@@ -23,7 +23,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-# 印（@auto_dev_watch）の付いたペインがあれば閉じ、なければ右下のペインを割って開く。
+# 印（@auto_dev_watch）の付いたペインがあれば閉じ、なければ右下のペインを割って開く（C-q + S のシェルのペインは割らない）。
 # 今のペインがリポジトリ（worktree なら元のリポジトリ）の中なら、そのリポジトリに絞る
 if [ "$mode" = --toggle ]; then
   pane=$(tmux list-panes -F '#{pane_id} #{@auto_dev_watch}' | awk '$2 == 1 { print $1; exit }')
@@ -33,9 +33,22 @@ if [ "$mode" = --toggle ]; then
     cmd=$0
     common=$(git -C "$(tmux display -p '#{pane_current_path}')" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) &&
       cmd="$0 --repo $(printf '%q' "$(basename "$(dirname "$common")")")"
+    # シェルのペイン（tmux-shell-toggle。監視の下に開く）があれば、それを割らない。監視を閉じてシェルが広がって
+    # いれば、シェルの上に開いてシェルを元の高さに戻す。広がっていなければ、シェルのすぐ上のペインを右下の代わりにする
+    shell=$(tmux list-panes -f '#{==:#{@scratch_shell},1}' -F '#{pane_id} #{pane_top} #{pane_left} #{pane_height}' | head -1)
     # 右の列のペインが1つだけ（claude-team のウィンドウで、右下の監視を閉じたあと）なら、上下に割って元の右下に開く
     br=$(tmux display -p -t '{bottom-right}' '#{pane_id}')
-    if [ "$br" = "$(tmux display -p -t '{top-right}' '#{pane_id}')" ] && [ "$br" != "$(tmux display -p -t '{top-left}' '#{pane_id}')" ]; then
+    if [ -n "$shell" ]; then
+      read -r shell top left h <<< "$shell"
+      height=${TMUX_SHELL_HEIGHT:-12}
+      if [ "$h" -gt "$height" ]; then
+        tmux split-window -d -v -b -l $((h - height - 1)) -t "$shell" "$cmd"
+      else
+        above=$(tmux list-panes -F '#{pane_id} #{pane_bottom} #{pane_left} #{pane_right}' |
+          awk -v top="$top" -v left="$left" '$2 + 2 == top && $3 <= left && left <= $4 { print $1; exit }')
+        tmux split-window -d -h -l "${CLAUDE_AUTO_DEV_WATCH_WIDTH:-60}" -t "$above" "$cmd"
+      fi
+    elif [ "$br" = "$(tmux display -p -t '{top-right}' '#{pane_id}')" ] && [ "$br" != "$(tmux display -p -t '{top-left}' '#{pane_id}')" ]; then
       tmux split-window -d -v -t '{bottom-right}' "$cmd"
     else
       tmux split-window -d -h -l "${CLAUDE_AUTO_DEV_WATCH_WIDTH:-60}" -t '{bottom-right}' "$cmd"

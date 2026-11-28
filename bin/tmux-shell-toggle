@@ -1,0 +1,24 @@
+#!/bin/bash
+# シェルのペインを開け閉めする（C-q + S）。開いている間もほかのペインに移れるよう、ポップアップでなくペインに出す。
+# 印（@scratch_shell）の付いたペインがなければ、監視のペイン（@auto_dev_watch）を上下に割って下に開く。
+# 監視のペインがなければ、右下のペインの下に開く。ディレクトリは今のペインと同じにし、カーソルはシェルに移す。
+# シェルのペインがあれば、カーソルがないときはシェルに移り、あるときは前にいたペインに戻って閉じる。
+# 使い方: tmux-shell-toggle（tmux の run-shell から呼ぶ）。高さは TMUX_SHELL_HEIGHT（行、既定 12）
+
+shell=$(tmux list-panes -f '#{==:#{@scratch_shell},1}' -F '#{pane_id} #{pane_active}' | head -1)
+if [ -n "$shell" ]; then
+  read -r id active <<< "$shell"
+  if [ "$active" = 1 ]; then
+    tmux select-pane -l 2>/dev/null
+    tmux kill-pane -t "$id"
+  else
+    tmux select-pane -t "$id"
+  fi
+  exit 0
+fi
+
+dir=$(tmux display -p '#{pane_current_path}')
+target=$(tmux list-panes -f '#{==:#{@auto_dev_watch},1}' -F '#{pane_id}' | head -1)
+[ -n "$target" ] || target='{bottom-right}'
+id=$(tmux split-window -P -F '#{pane_id}' -v -l "${TMUX_SHELL_HEIGHT:-12}" -t "$target" -c "$dir")
+tmux set -p -t "$id" @scratch_shell 1
