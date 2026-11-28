@@ -34,11 +34,18 @@ setup() {
   export XDG_CACHE_HOME="$tmp" CLAUDE_AUTO_DEV_STATE_DIR="$state" CLAUDE_AUTO_DEV_NOW="$now" LINES=40 COLUMNS=60
   export TMUX_AUTO_DEV_STATUS=/usr/bin/true TMUX_AUTO_DEV_TTL=100000 FAKE_LOG="$tmp/fake.log" TMUX_PANE=
   export PATH="$tmp/bin:$PATH"
-  export FAKE_PANES= FAKE_PATH=/ FAKE_BR=%1 FAKE_TR=%1 FAKE_TL=%1
+  export FAKE_PANES='' FAKE_SHELL='' FAKE_ABOVE='' FAKE_PATH=/ FAKE_BR=%1 FAKE_TR=%1 FAKE_TL=%1
   cat > "$tmp/bin/tmux" <<'EOF'
 #!/bin/bash
 echo "tmux $*" >> "$FAKE_LOG"
-[ "$1" != list-panes ] || printf '%s' "$FAKE_PANES"
+# list-panes は、シェルのペイン（@scratch_shell）を探すときは FAKE_SHELL、ペインの位置（pane_bottom）を見るときは FAKE_ABOVE、それ以外は FAKE_PANES を返す
+if [ "$1" = list-panes ]; then
+  case "$*" in
+    *@scratch_shell*) printf '%s' "$FAKE_SHELL" ;;
+    *pane_bottom*) printf '%s' "$FAKE_ABOVE" ;;
+    *) printf '%s' "$FAKE_PANES" ;;
+  esac
+fi
 # display は、-t でペインを指したらそのペインの ID（FAKE_BR・FAKE_TR・FAKE_TL）、それ以外は今のペインのパスを返す
 if [ "$1" = display ]; then
   case "$*" in
@@ -213,6 +220,17 @@ assert_eq "右の列のペインが1つだけなら、上下に割って元の�
 setup
 FAKE_BR=%3 FAKE_TR=%2 FAKE_TL=%1 FAKE_PANES=$'%1 \n%2 \n%3 \n' "$bin/claude-auto-dev-watch" --toggle
 assert_eq "右の列にペインが2つ以上あれば、右下のペインを左右に割って開く" "yes" "$(has "$(cat "$FAKE_LOG")" "tmux split-window -d -h -l 60 -t {bottom-right} $bin/claude-auto-dev-watch")"
+
+# C-q + S のシェルのペイン（tmux-shell-toggle）があるとき。シェルは割らない
+# FAKE_SHELL は「ID 上端 左端 高さ」、FAKE_ABOVE は「ID 下端 左端 右端」のペインの一覧
+setup
+FAKE_SHELL='%5 0 140 50' FAKE_PANES=$'%1 \n%5 \n' "$bin/claude-auto-dev-watch" --toggle
+assert_eq "監視を閉じてシェルが広がっていれば、シェルの上に開き、シェルを12行に戻す" "yes" "$(has "$(cat "$FAKE_LOG")" "tmux split-window -d -v -b -l 37 -t %5 $bin/claude-auto-dev-watch")"
+assert_eq "シェルが広がっていれば、右下は割らない" "no" "$(has "$(cat "$FAKE_LOG")" "{bottom-right} $bin/claude-auto-dev-watch")"
+
+setup
+FAKE_SHELL='%5 38 101 12' FAKE_ABOVE=$'%0 49 0 99\n%1 36 101 199\n' FAKE_PANES=$'%0 \n%1 \n%5 \n' "$bin/claude-auto-dev-watch" --toggle
+assert_eq "シェルが広がっていなければ、シェルのすぐ上のペインを左右に割る" "yes" "$(has "$(cat "$FAKE_LOG")" "tmux split-window -d -h -l 60 -t %1 $bin/claude-auto-dev-watch")"
 
 setup
 git init -q "$tmp/my-app" && mkdir -p "$tmp/my-app/src"
