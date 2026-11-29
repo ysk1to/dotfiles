@@ -1,0 +1,36 @@
+#!/bin/bash
+# Claude Code のフック（Stop）から呼ばれ、そのターンの応答の本文が英語なら、止めて日本語で書き直させる。
+# 本文は、最後の本人のプロンプトのあとの応答の文（と入力の last_assistant_message）から、コードの囲み・
+# インラインのコード・URL を除いたもの。英字が CLAUDE_JAPANESE_MIN_LATIN（既定 40）字以上あり、
+# 日本語の文字（かな・漢字）が英字との合計の CLAUDE_JAPANESE_MIN_PERCENT（既定 30）% 未満なら止める。
+# 止めたあとの書き直し（stop_hook_active）では、もう止めない
+
+min_latin="${CLAUDE_JAPANESE_MIN_LATIN:-40}"
+min_percent="${CLAUDE_JAPANESE_MIN_PERCENT:-30}"
+
+input=$(cat)
+[ "$(echo "$input" | jq -r '.stop_hook_active // false')" = true ] && exit 0
+transcript=$(echo "$input" | jq -r '.transcript_path // empty')
+last=$(echo "$input" | jq -r '.last_assistant_message // empty')
+[ -f "$transcript" ] || [ -n "$last" ] || exit 0
+
+# 最後の本人のプロンプト（tool_result でない user の行）のあとの、応答の文
+turn=""
+if [ -f "$transcript" ]; then
+  turn=$(tail -n 500 "$transcript" | jq -Rs '
+    [split("\n")[] | fromjson? | select(.type == "user" or .type == "assistant")]
+    | (map(.type == "user" and ((.message.content | type) == "string"
+        or ([.message.content[]? | .type] | index("tool_result") | not))) | rindex(true)) as $i
+    | .[(($i // -1) + 1):][] | select(.type == "assistant")
+    | .message.content[]? | select(.type == "text") | .text' -r)
+fi
+
+read -r japanese latin < <(printf '%s\n%s' "$turn" "$last" | jq -Rsr '
+  gsub("```[\\s\\S]*?```"; "") | gsub("`[^`\n]*`"; "") | gsub("https?://\\S+"; "")
+  | "\([match("[\\p{Hiragana}\\p{Katakana}\\p{Han}]"; "g")] | length) \([match("[A-Za-z]"; "g")] | length)"')
+
+[ "${latin:-0}" -ge "$min_latin" ] || exit 0
+[ $((japanese * 100)) -lt $((min_percent * (japanese + latin))) ] || exit 0
+
+reason="応答が英語になっています（日本語の文字 ${japanese} 字、英字 ${latin} 字。コードと URL を除く）。応答は常に日本語で書く決まりです。今の応答と同じ内容を、日本語で書き直してください。識別子・コマンド・パスは元の表記のままでかまいません。"
+jq -n --arg reason "$reason" '{decision: "block", reason: $reason}'

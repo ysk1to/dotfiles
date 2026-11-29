@@ -92,6 +92,11 @@
             "type": "command",
             "command": "~/bin/tmux-claude-notify done",
             "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "~/bin/claude-japanese-guard",
+            "timeout": 5
           }
         ]
       }
