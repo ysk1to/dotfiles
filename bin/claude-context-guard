@@ -15,6 +15,8 @@ input=$(cat)
 transcript=$(echo "$input" | jq -r '.transcript_path // empty')
 session=$(echo "$input" | jq -r '.session_id // empty')
 event=$(echo "$input" | jq -r '.hook_event_name // "PostToolUse"')
+# バックグラウンドの作業の完了通知も UserPromptSubmit で来る。本人の送信ではないので、止めない
+notification=$(echo "$input" | jq -r '.prompt // "" | startswith("<task-notification>")')
 [ -f "$transcript" ] && [ -n "$session" ] || exit 0
 
 # 最後の応答で送ったコンテキストの量と、その応答の時刻（わからなければ 0）
@@ -34,7 +36,7 @@ fi
 mkdir -p "$state_dir"
 
 minutes=$((($(date +%s) - last) / 60))
-if [ "$event" = UserPromptSubmit ] && [ "$last" -gt 0 ] && [ "$minutes" -ge "$gap_minutes" ]; then
+if [ "$event" = UserPromptSubmit ] && [ "$notification" = false ] && [ "$last" -gt 0 ] && [ "$minutes" -ge "$gap_minutes" ]; then
   if [ ! -f "$resumed" ]; then
     touch "$resumed"
     size="文脈の約$((tokens / 10000))万トークンを作り直します。"

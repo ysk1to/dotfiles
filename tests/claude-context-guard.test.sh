@@ -39,8 +39,11 @@ write_transcript() {
   } > "$transcript"
 }
 
+# $1 はイベント名（省けば PostToolUse）、$2 は送ったプロンプト（省けば hi）
 run() {
-  echo "{\"session_id\":\"s1\",\"transcript_path\":\"$transcript\",\"hook_event_name\":\"${1:-PostToolUse}\"}" | "$bin/claude-context-guard"
+  jq -n --arg transcript "$transcript" --arg event "${1:-PostToolUse}" --arg prompt "${2:-hi}" \
+    '{session_id: "s1", transcript_path: $transcript, hook_event_name: $event, prompt: $prompt}' |
+    "$bin/claude-context-guard"
 }
 
 # しきい値より少なければ何も出さない
@@ -92,6 +95,13 @@ assert_eq "通したときに記録を促す" "UserPromptSubmit" "$(echo "$out" 
 # 通したあと、また長くあけたら、もう一度止める
 write_transcript 170000 90
 assert_eq "次に長くあけたらまた止める" "block" "$(run UserPromptSubmit | jq -r '.decision')"
+
+# バックグラウンドの作業の完了通知は本人の送信ではないので止めない。そのあとの本人の送信は止める
+setup
+write_transcript 160000 61
+notification=$'<task-notification>\n<task-id>b1</task-id>\n</task-notification>'
+assert_eq "完了通知は止めない" "null" "$(run UserPromptSubmit "$notification" | jq -r '.decision')"
+assert_eq "完了通知のあとの本人の送信は止める" "block" "$(run UserPromptSubmit | jq -r '.decision')"
 
 # 30万トークン以上なら、作り直しが大きいことを書く
 setup
