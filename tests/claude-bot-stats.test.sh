@@ -107,12 +107,16 @@ event 800 my-app start "Evaluator"
 event 700 my-app notice "Evaluator: 直す案 2 件、消す案 0 件"
 event 600 my-app start "Evaluator"
 event 500 my-app fail "summary.md を残さずに終わりました。ログ: /x.log"
+event 400 my-app start "Tutor（仕入れ）"
+event 300 my-app start "Tutor（振り返り）"
+event 200 my-app fail "trend.md を残さずに終わりました。ログ: /x.log"
 assert_eq "前の文言と役割の名前が混ざっていても、Engineer を数える" '{"runs":2,"pr":2}' "$(q '.bots["my-app"].Engineer | {runs, pr}')"
 assert_eq "前の文言と役割の名前が混ざっていても、Planner を数える" '{"runs":2,"issue":3}' "$(q '.bots["my-app"].Planner | {runs, issue}')"
 assert_eq "前の文言と役割の名前が混ざっていても、Auditor を数える" '{"runs":2,"issue":1}' "$(q '.bots["my-app"].Auditor | {runs, issue}')"
 assert_eq "前の文言と役割の名前が混ざっていても、Researcher の回と案を数える" '{"runs":2,"ideas":8,"adopted":3}' \
   "$(q '.bots["my-app"].Researcher | {runs, ideas, adopted}')"
 assert_eq "Evaluator の回は Evaluator として、失敗も数える" '{"runs":2,"fail":1}' "$(q '.bots["my-app"].Evaluator | {runs, fail}')"
+assert_eq "Tutor の仕入れと振り返りの回は Tutor として、失敗も数える" '{"runs":2,"fail":1}' "$(q '.bots["my-app"].Tutor | {runs, fail}')"
 
 setup
 event $((8 * day)) my-app start "#1 に着手"
@@ -357,6 +361,15 @@ usage_rec 3000 my-app 50 64
 assert_eq "役割の名前で書いた着手からも、使った分の役割を決める" \
   '{"Auditor":{"runs":1,"used":1,"per_run":1},"Engineer":{"runs":1,"used":2,"per_run":2},"Evaluator":{"runs":1,"used":1,"per_run":1},"Planner":{"runs":1,"used":1,"per_run":1},"Researcher":{"runs":1,"used":2,"per_run":2}}' \
   "$(q '.usage.seven_day.roles')"
+
+setup
+usage_rec 5000 my-app 40 60
+event 4800 my-app start "Tutor（仕入れ）"
+stream my-app-1-20261122-104000 4500 "0.41:" "0.42:"
+stream my-app-20261122-104000 4400 "0.42:" "0.44:"
+usage_rec 3000 my-app 50 64
+assert_eq "Tutor の回の使った分を、段ごとの起動を1回として Tutor に数える" \
+  '{"Tutor":{"runs":2,"used":3,"per_run":1.5}}' "$(q '.usage.seven_day.roles')"
 
 setup
 usage_rec 3000 my-app 45 62

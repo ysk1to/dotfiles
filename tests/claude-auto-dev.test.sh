@@ -63,6 +63,8 @@ setup() {
 # FAKE_JUDGE_EXIT があればその終了コードで終わる。
 # 精査の回（CLAUDE_AUTO_DEV_REVIEW_DIR がある）では、FAKE_REVIEW_FILES の番号のファイルに FAKE_REVIEW_TEXT を書き、
 # FAKE_REVIEW_NEW 個の new-0N.md に FAKE_PLAN_TEXT を書き、FAKE_REVIEW_EXIT があればその終了コードで終わる。
+# Tutor の回（CLAUDE_AUTO_DEV_TUTOR_DIR がある）では、FAKE_TUTOR_COPY があれば起動したときの置き場をそこに写し、
+# FAKE_TUTOR_TREND があれば trend.md に、FAKE_TUTOR_TOPIC があれば topics/01.md に書き、FAKE_TUTOR_EXIT があればその終了コードで終わる。
 # Evaluator の回（CLAUDE_AUTO_DEV_EVALUATE_DIR がある）では、FAKE_SUMMARY_TEXT があれば summary.md に書き、
 # FAKE_EVALUATE_EXIT があればその終了コードで終わる。
 # FAKE_USAGE_LIMIT（解除の時刻）があれば、どの回でも使用量の上限で止まった結果を出して終わる。
@@ -79,6 +81,7 @@ fake_bin() {
   export FAKE_ALL_ISSUES_AFTER= FAKE_CREATE_FAIL= FAKE_USAGE_LIMIT= FAKE_FABLE_LIMIT= FAKE_FABLE_CREDITS= FAKE_BLOCKED='[]' FAKE_CREATE_SEQ= FAKE_PLAN_TEXT_2=
   export FAKE_RESEARCH_MEMO='ほかのサイトの調査メモ' FAKE_RESEARCH_EXIT= FAKE_PLAN_DONE=
   export FAKE_SUMMARY_TEXT= FAKE_EVALUATE_EXIT= FAKE_DECISION_ISSUES= FAKE_EVAL_PRS=
+  export FAKE_TUTOR_COPY= FAKE_TUTOR_TREND= FAKE_TUTOR_TOPIC= FAKE_TUTOR_EXIT= FAKE_PR_VIEW= FAKE_PR_DIFF=
   # 偽の claude-bot-stats。呼ばれた引数を残し、--json なら JSON を、そうでなければテキストを返す
   export CLAUDE_AUTO_DEV_BOT_STATS="$tmp/bin/claude-bot-stats"
   printf '%s\n' '#!/bin/bash' 'echo "claude-bot-stats $*" >> "$FAKE_LOG"' \
@@ -116,6 +119,14 @@ elif [ -n "$CLAUDE_AUTO_DEV_REVIEW_DIR" ]; then
   i=1
   while [ "$i" -le "$FAKE_REVIEW_NEW" ]; do printf '%s\n' "$FAKE_PLAN_TEXT" > "$CLAUDE_AUTO_DEV_REVIEW_DIR/new-0$i.md"; i=$((i + 1)); done
   FAKE_CLAUDE_EXIT="${FAKE_REVIEW_EXIT:-0}"
+elif [ -n "$CLAUDE_AUTO_DEV_TUTOR_DIR" ]; then
+  [ -z "$FAKE_TUTOR_COPY" ] || cp -R "$CLAUDE_AUTO_DEV_TUTOR_DIR" "$FAKE_TUTOR_COPY"
+  [ -z "$FAKE_TUTOR_TREND" ] || printf '%s\n' "$FAKE_TUTOR_TREND" > "$CLAUDE_AUTO_DEV_TUTOR_DIR/trend.md"
+  if [ -n "$FAKE_TUTOR_TOPIC" ]; then
+    mkdir -p "$CLAUDE_AUTO_DEV_TUTOR_DIR/topics"
+    printf '%s\n' "$FAKE_TUTOR_TOPIC" > "$CLAUDE_AUTO_DEV_TUTOR_DIR/topics/01.md"
+  fi
+  FAKE_CLAUDE_EXIT="${FAKE_TUTOR_EXIT:-0}"
 elif [ -n "$CLAUDE_AUTO_DEV_EVALUATE_DIR" ]; then
   [ -z "$FAKE_SUMMARY_TEXT" ] || printf '%s\n' "$FAKE_SUMMARY_TEXT" > "$CLAUDE_AUTO_DEV_EVALUATE_DIR/summary.md"
   FAKE_CLAUDE_EXIT="${FAKE_EVALUATE_EXIT:-0}"
@@ -172,6 +183,8 @@ case "$1 $2" in
   "pr list") case "$*" in *"--state merged"*) echo "$FAKE_MERGED_PRS" ;;
     *"--state all"*) echo "gh pwd=$PWD $*" >> "$FAKE_LOG"; echo "${FAKE_EVAL_PRS:-[]}" ;; *) echo "$FAKE_PRS" ;; esac ;;
   "pr edit") echo "gh pr edit $*" >> "$FAKE_LOG" ;;
+  "pr view") echo "gh pr view $*" >> "$FAKE_LOG"; echo "$FAKE_PR_VIEW" ;;
+  "pr diff") echo "gh pr diff $*" >> "$FAKE_LOG"; echo "$FAKE_PR_DIFF" ;;
   "pr create") printf 'gh pr create arg=%s\n' "$@" >> "$FAKE_LOG"; sed 's/^/gh pr create body=/' >> "$FAKE_LOG"
     echo https://github.com/me/my-app/pull/12 ;;
   "label list") echo "$FAKE_LABELS" ;;
@@ -210,6 +223,7 @@ echo "$FAKE_NOTION_TOKEN"
 EOF
   # 偽の curl（Notion の API）。ページは $FAKE_NOTION_DIR/<ID>.md（本文）と <ID>.title（タイトル）で用意し、ないページは 404 を返す。
   # 開発ログの一覧は $FAKE_NOTION_DIR/query.json を返す（FAKE_NOTION_QUERY_FAIL があれば 500）。
+  # $FAKE_NOTION_DIR/query-<data source の ID>.json があれば、その data source の一覧にはそれを返す。
   # ページの作成は、送られた JSON を $FAKE_NOTION_POSTS に1行ずつ残し、URL が https://www.notion.so/new-page のページを返す
   # （FAKE_NOTION_POST_FAIL があれば 400）。
   # 呼ばれ方（メソッドと URL、引数）と、設定（-K -）にトークンが入っていたかを残す
@@ -248,7 +262,10 @@ case "$method $path" in
   "POST /data_sources/"*/query)
     sed 's/^/curl query=/' "$data" >> "$FAKE_LOG"
     if [ -n "$FAKE_NOTION_QUERY_FAIL" ]; then code=500; echo '{"object":"error","status":500,"code":"internal_server_error"}' > "$out"
-    else cp "$FAKE_NOTION_DIR/query.json" "$out"; fi ;;
+    else
+      ds=${path#/data_sources/}; ds=${ds%/query}
+      if [ -f "$FAKE_NOTION_DIR/query-$ds.json" ]; then cp "$FAKE_NOTION_DIR/query-$ds.json" "$out"; else cp "$FAKE_NOTION_DIR/query.json" "$out"; fi
+    fi ;;
   "POST /pages")
     jq -c . "$data" >> "$FAKE_NOTION_POSTS"
     if [ -n "$FAKE_NOTION_POST_FAIL" ]; then code=400; echo '{"object":"error","status":400,"code":"validation_error"}' > "$out"
@@ -3118,5 +3135,286 @@ assert_eq "${label}は成功で終わる" "0" "$?"
 assert_eq "${label}は、Notion の API を呼ばない" "0" "$(curl_calls)"
 assert_eq "${label}は、Notion の MCP を許す" "yes" "$(has_line "$(args_after --allowedTools)" mcp__claude_ai_Notion__notion-fetch)"
 assert_eq "${label}は、Notion の MCP を禁止しない" "no" "$(has_line "$(args_after --disallowedTools)" mcp__claude_ai_Notion__notion-fetch)"
+
+# ---- Tutor の回 ----
+# リポジトリに .claude/tutor.md があれば、火・金（6時から）に仕入れの回を、日曜（6時から）に振り返りの回を、1日に1回まで起動する。
+# Notion は MCP で扱わず、起動スクリプトが API で読み書きする。DB の ID は共通の設定ファイル tutor に置く（どのリポジトリでも同じ。ID はどれも作り物）
+tue=$(at '2026-11-17 07:00')
+mon=$(at '2026-11-16 07:00')
+sun=$(at '2026-11-22 07:00')
+sun_early=$(at '2026-11-22 05:00')
+tds_trends=bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb
+tds_topics=cccccccc-cccc-cccc-cccc-cccccccccccc
+tds_devlog=dddddddd-dddd-dddd-dddd-dddddddddddd
+tdev1=88888888888888888888888888888888
+ttrend1=77777777777777777777777777777777
+fri=$(at '2026-11-20 07:00')
+fake_tutor_skill() {
+  mkdir -p "$CLAUDE_AUTO_DEV_SKILLS_DIR/tutor"
+  printf '%s\n' '---' 'name: tutor' 'description: Tutor の手順' '---' '' '# Tutor のスキルの本文です' > "$CLAUDE_AUTO_DEV_SKILLS_DIR/tutor/SKILL.md"
+  echo '# 振り返りの手順です' > "$CLAUDE_AUTO_DEV_SKILLS_DIR/tutor/review.md"
+  echo '# まとめる段の手順です' > "$CLAUDE_AUTO_DEV_SKILLS_DIR/tutor/digest.md"
+  echo '# Web を読む段の手順です' > "$CLAUDE_AUTO_DEV_SKILLS_DIR/tutor/research.md"
+}
+# 作り物の Notion。学習 DB に話題が1件、開発ログ DB に、PR のリンクがある開発ログが1件
+fake_tutor_notion() {
+  mkdir -p "$FAKE_NOTION_DIR"
+  echo '{"object":"list","results":[]}' > "$FAKE_NOTION_DIR/query.json"
+  jq -n '{object: "list", results: [{object: "page", id: "t1", url: "https://www.notion.so/topic-1", properties: {
+    "話題": {type: "title", title: [{plain_text: "プロンプトキャッシュの保持時間"}]}, "状態": {type: "status", status: {name: "未読"}},
+    "出典": {type: "url", url: "https://example.com/cache"}}}]}' > "$FAKE_NOTION_DIR/query-$tds_topics.json"
+  jq -n --arg d "$tdev1" '{object: "list", results: [{object: "page", id: $d, url: "https://www.notion.so/log-\($d)", properties: {
+    "要約": {type: "title", title: [{plain_text: "使用量の段階を足した"}]}, "日付": {type: "date", date: {start: "2026-11-20"}},
+    "リンク": {type: "url", url: "https://github.com/me/my-app/pull/7"}}}]}' > "$FAKE_NOTION_DIR/query-$tds_devlog.json"
+  notion_page "$tdev1" "eco の段階を足した理由の本文" "使用量の段階を足した"
+  jq -n --arg d "$ttrend1" '{object: "list", results: [{object: "page", id: $d, url: "https://www.notion.so/trend-\($d)", properties: {
+    "回": {type: "title", title: [{plain_text: "2026-11-13 の動向"}]}, "日付": {type: "date", date: {start: "2026-11-13"}}}}]}' > "$FAKE_NOTION_DIR/query-$tds_trends.json"
+  notion_page "$ttrend1" "前の回の動向の本文" "2026-11-13 の動向"
+}
+enable_tutor() {
+  fake_tutor_skill
+  push_claude_file tutor.md "Tutor のリポジトリの決まりです"
+  fake_tutor_notion
+  printf 'trends=%s\ntopics=%s\ndevlog=%s\n' "$tds_trends" "$tds_topics" "$tds_devlog" > "$CLAUDE_AUTO_DEV_CONFIG_DIR/tutor"
+  export FAKE_NOTION_TOKEN=fake-notion-token-for-test
+  fake_tutor_feed
+}
+# 作り物の claude-tutor-feed。呼ばれた引数を tutor-feed で残す。材料を集めるときは items.md と seen.tsv を書き、FAKE_FEED_EXIT で終わる
+fake_tutor_feed() {
+  cat > "$tmp/bin/claude-tutor-feed" <<'FEED'
+#!/bin/bash
+echo "tutor-feed $*" >> "$FAKE_LOG"
+[ "$1" = --save ] && exit 0
+mkdir -p "$1/transcripts"
+echo '# 新しい項目の一覧です' > "$1/items.md"
+echo '字幕の本文です' > "$1/transcripts/01.txt"
+printf 'Anthropic\t2026-11-16T00:00:00Z\n' > "$1/seen.tsv"
+exit "${FAKE_FEED_EXIT:-0}"
+FEED
+  chmod +x "$tmp/bin/claude-tutor-feed"
+  export CLAUDE_AUTO_DEV_TUTOR_FEED="$tmp/bin/claude-tutor-feed"
+}
+tutor_last() { echo "$CLAUDE_AUTO_DEV_STATE_DIR/tutor-$1-last/my-app"; }
+tutor_posts() { cat "$FAKE_NOTION_POSTS" 2>/dev/null; }
+topic_text=$'話題: サブエージェントに文脈を分ける理由\n分野: エージェント, 未知の分野\n出典: https://github.com/me/my-app/pull/7\n\n## 要点\n分けると速い'
+run_tutor() {
+  FAKE_PR_VIEW='PR の説明です' FAKE_PR_DIFF='+ 差分の行' "$bin/claude-auto-dev" "$repo" >/dev/null 2>&1
+}
+
+# 振り返りの回
+setup
+enable_tutor
+export CLAUDE_AUTO_DEV_NOW="$sun"
+FAKE_TUTOR_COPY="$tmp/tutor-copy" FAKE_TUTOR_TOPIC="$topic_text" run_tutor
+code=$?
+prompt=$(plan_prompt)
+label="Tutor の振り返りの回"
+assert_eq "${label}は成功で終わる" "0" "$code"
+assert_eq "${label}は、Tutor（振り返り）として起動する" "yes" "$(echo "$prompt" | head -n 1 | grep -q 'Tutor（振り返り）として起動された' && echo yes || echo no)"
+assert_eq "${label}、<procedure> に SKILL.md の本文と review.md を入れる" "yes yes" \
+  "$(section_of procedure | grep -q 'Tutor のスキルの本文です' && echo yes || echo no) $(section_of procedure | grep -q '振り返りの手順です' && echo yes || echo no)"
+assert_eq "${label}、<procedure> に frontmatter を入れない" "no" "$(section_of procedure | grep -q '^name: tutor' && echo yes || echo no)"
+assert_eq "${label}、<repository> に .claude/tutor.md の中身を入れる" "yes" "$(section_of repository | grep -q 'Tutor のリポジトリの決まりです' && echo yes || echo no)"
+assert_eq "${label}の開始を、役割の名前で残す" "start	Tutor（振り返り）" "$(cut -f3- "$CLAUDE_AUTO_DEV_STATE_DIR/events.tsv" | grep '^start')"
+assert_eq "${label}のモデルは opus" "opus" "$(args_after --model)"
+assert_eq "${label}は MCP を読まない" "yes" "$(grep -qxF 'claude arg=--strict-mcp-config' "$FAKE_LOG" && echo yes || echo no)"
+assert_eq "${label}は Bash を使わない" "Read,Edit,Write,Glob,Grep" "$(args_after --tools)"
+assert_eq "${label}は Notion の MCP を許さない" "no" "$(args_after --allowedTools | grep -q 'mcp__claude_ai_Notion' && echo yes || echo no)"
+copy="$tmp/tutor-copy"
+assert_eq "${label}、学習 DB の話題を topics.md に置く" "yes" "$(grep -q 'プロンプトキャッシュの保持時間.*未読.*https://example.com/cache' "$copy/topics.md" 2>/dev/null && echo yes || echo no)"
+assert_eq "${label}、開発ログの要約と本文を devlogs.md に置く" "yes yes" \
+  "$(grep -q '使用量の段階を足した' "$copy/devlogs.md" 2>/dev/null && echo yes || echo no) $(grep -q 'eco の段階を足した理由の本文' "$copy/devlogs.md" 2>/dev/null && echo yes || echo no)"
+assert_eq "${label}、開発ログのリンクの PR の説明と差分を prs/ に置く" "yes yes" \
+  "$(cat "$copy"/prs/*.md 2>/dev/null | grep -q 'PR の説明です' && echo yes || echo no) $(cat "$copy"/prs/*.md 2>/dev/null | grep -q '+ 差分の行' && echo yes || echo no)"
+assert_eq "${label}、開発ログは直近7日を全プロジェクトから引く" "yes no" \
+  "$(grep '^curl query=' "$FAKE_LOG" | grep -q '"on_or_after":"2026-11-15"' && echo yes || echo no) $(grep '^curl query=' "$FAKE_LOG" | grep -q 'プロジェクト' && echo yes || echo no)"
+post=$(tutor_posts | head -n 1)
+assert_eq "${label}、話題を学習 DB に足す" "$tds_topics" "$(echo "$post" | jq -r '.parent.data_source_id')"
+assert_eq "${label}、話題の名前・状態・出どころ・出典・追加日を入れる" \
+  "サブエージェントに文脈を分ける理由 未読 振り返り https://github.com/me/my-app/pull/7 2026-11-22" \
+  "$(echo "$post" | jq -r '[.properties["話題"].title[0].text.content, .properties["状態"].status.name, .properties["出どころ"].select.name, .properties["出典"].url, .properties["追加日"].date.start] | join(" ")')"
+assert_eq "${label}、分野は決まった値だけを入れる" '["エージェント"]' "$(echo "$post" | jq -c '[.properties["分野"].multi_select[].name]')"
+assert_eq "${label}、本文に頭の行を入れない" "yes no" "$(echo "$post" | jq -r '.markdown' | grep -q '## 要点' && echo yes || echo no) $(echo "$post" | jq -r '.markdown' | grep -q '^話題:' && echo yes || echo no)"
+assert_eq "${label}、うまくいったら今日の日付を残す" "2026-11-22" "$(cat "$(tutor_last review)" 2>/dev/null)"
+assert_eq "${label}、足した数をできごとに残す" "notice	Tutor（振り返り）: 話題 1 件" "$(cut -f3- "$CLAUDE_AUTO_DEV_STATE_DIR/events.tsv" | grep '^notice	Tutor')"
+assert_eq "${label}のあと置き場を残さない" "no" "$([ -e "$CLAUDE_AUTO_DEV_STATE_DIR/tutor/my-app" ] && echo yes || echo no)"
+# 同じ日の次の起動では、振り返りの回にしない
+rm -f "$CLAUDE_AUTO_DEV_STATE_DIR/pace-last/my-app"
+FAKE_TUTOR_TOPIC="$topic_text" run_tutor
+assert_eq "振り返りの回は1日に1回まで" "1" "$(grep -c 'Tutor（振り返り）として起動された' "$FAKE_LOG")"
+
+# 話題がなくても、うまくいった回にする
+setup
+enable_tutor
+export CLAUDE_AUTO_DEV_NOW="$sun"
+run_tutor
+assert_eq "話題のない振り返りの回は、成功で終わり、学習 DB に何も足さない" "0 0" "$? $(tutor_posts | grep -c .)"
+assert_eq "話題のない振り返りの回も、今日の日付を残す" "2026-11-22" "$(cat "$(tutor_last review)" 2>/dev/null)"
+
+# 日曜でも、6時より前と、.claude/tutor.md がないときは振り返りの回にしない。月曜もしない
+for case in early nofile monday; do
+  setup
+  enable_tutor
+  export CLAUDE_AUTO_DEV_NOW="$sun"
+  case $case in
+    early) export CLAUDE_AUTO_DEV_NOW="$sun_early" ;;
+    nofile) (cd "$tmp/seed" && git rm -q .claude/tutor.md && git commit -qm rm && git push -q origin main) ;;
+    monday) export CLAUDE_AUTO_DEV_NOW="$mon" ;;
+  esac
+  run_tutor
+  assert_eq "振り返りの回にしない（${case}）" "no" "$(grep -q 'Tutor（振り返り）として起動された' "$FAKE_LOG" && echo yes || echo no)"
+done
+
+# claude が失敗したら、日付を残さず、Tutor の失敗として知らせる。次の起動でやり直す
+setup
+enable_tutor
+export CLAUDE_AUTO_DEV_NOW="$sun"
+FAKE_TUTOR_TOPIC="$topic_text" FAKE_TUTOR_EXIT=3 run_tutor
+code=$?
+label="claude が失敗した振り返りの回"
+assert_eq "${label}は失敗で終わる" "3" "$code"
+assert_eq "${label}、学習 DB に足さない" "0" "$(tutor_posts | grep -c .)"
+assert_eq "${label}、日付を残さない" "no" "$([ -e "$(tutor_last review)" ] && echo yes || echo no)"
+assert_eq "${label}、Tutor の失敗として通知する" "yes" "$(cut -f2 "$CLAUDE_AUTO_DEV_STATE_DIR/notices/my-app.tsv" 2>/dev/null | grep -qx 'の Tutor が失敗' && echo yes || echo no)"
+
+# 学習 DB に足せなかった話題は残して知らせる。重ねて足さないよう、日付は残す
+setup
+enable_tutor
+export CLAUDE_AUTO_DEV_NOW="$sun"
+FAKE_NOTION_POST_FAIL=1 FAKE_TUTOR_TOPIC="$topic_text" run_tutor
+label="学習 DB に足せなかった振り返りの回"
+assert_eq "${label}、話題のファイルを残す" "1" "$(find "$CLAUDE_AUTO_DEV_STATE_DIR/tutor-failed" -name '*.md' 2>/dev/null | wc -l | tr -d ' ')"
+assert_eq "${label}、通知する" "yes" "$(cut -f2 "$CLAUDE_AUTO_DEV_STATE_DIR/notices/my-app.tsv" 2>/dev/null | grep -qx 'の Tutor' && echo yes || echo no)"
+assert_eq "${label}も、日付を残す" "2026-11-22" "$(cat "$(tutor_last review)" 2>/dev/null)"
+
+# 設定ファイル tutor かトークンがなければ、claude を起動せず、Tutor の失敗として知らせる
+for miss in config token; do
+  setup
+  enable_tutor
+  export CLAUDE_AUTO_DEV_NOW="$sun"
+  [ "$miss" = config ] && rm "$CLAUDE_AUTO_DEV_CONFIG_DIR/tutor"
+  [ "$miss" = token ] && export FAKE_NOTION_TOKEN=
+  run_tutor
+  label="Tutor の設定がない（${miss}）とき"
+  assert_eq "${label}、claude を起動しない" "0" "$(claude_calls)"
+  assert_eq "${label}、Tutor の失敗として知らせる" "yes" "$(cut -f2 "$CLAUDE_AUTO_DEV_STATE_DIR/notices/my-app.tsv" 2>/dev/null | grep -qx 'の Tutor が失敗' && echo yes || echo no)"
+done
+
+# tutor スキルがなければ、claude を起動せず、Tutor の失敗として知らせる
+setup
+enable_tutor
+export CLAUDE_AUTO_DEV_NOW="$sun"
+rm "$CLAUDE_AUTO_DEV_SKILLS_DIR/tutor/review.md"
+run_tutor
+assert_eq "review.md がなければ claude を起動しない" "0" "$(claude_calls)"
+assert_eq "review.md がなければ、探した場所を知らせる" "yes" "$(grep -qF "$CLAUDE_AUTO_DEV_SKILLS_DIR/tutor/review.md" "$CLAUDE_AUTO_DEV_STATE_DIR/notices/my-app.tsv" 2>/dev/null && echo yes || echo no)"
+
+# 仕入れの回: 材料を集め、Web を読む段（sonnet）とまとめる段（opus）を別に起動し、動向 DB と学習 DB に足してから、見た項目の状態を移す
+trend_text=$'件数: 7\n分野: Claude Code, 未知の分野\n\n## 今週の動き\nリリースが続いた'
+feed_text=$'話題: プロンプトキャッシュの読み直し\n分野: Claude Code\n出典: https://example.com/release\n\n## 要点\n読み直すと安い'
+run_feed() {
+  FAKE_TUTOR_COPY="$tmp/feed-copy" FAKE_TUTOR_TREND="$trend_text" FAKE_TUTOR_TOPIC="$feed_text" "$bin/claude-auto-dev" "$repo" >/dev/null 2>&1
+}
+feed_calls() { grep '^tutor-feed ' "$FAKE_LOG" 2>/dev/null; }
+setup
+enable_tutor
+export CLAUDE_AUTO_DEV_NOW="$tue"
+run_feed
+code=$?
+label="Tutor の仕入れの回"
+assert_eq "${label}は成功で終わる" "0" "$code"
+assert_eq "${label}は claude を2回起動する（Web を読む段・まとめる段）" "2" "$(claude_calls)"
+assert_eq "${label}、先に材料を集める" "yes" "$(feed_calls | head -n 1 | grep -q '^tutor-feed /' && echo yes || echo no)"
+feed_dir=$(feed_calls | head -n 1 | sed 's/^tutor-feed //')
+assert_eq "${label}、Web を読む段は Tutor（仕入れ・調査）として起動する" "yes" "$(call_args_after 1 -p | head -n 1 | grep -q 'Tutor（仕入れ・調査）として起動された' && echo yes || echo no)"
+assert_eq "${label}、Web を読む段に research.md を渡す" "yes" "$(call_args_after 1 -p | grep -q 'Web を読む段の手順です' && echo yes || echo no)"
+assert_eq "${label}、Web を読む段に SKILL.md と .claude/tutor.md を渡さない" "no no" \
+  "$(call_args_after 1 -p | grep -q 'Tutor のスキルの本文です' && echo yes || echo no) $(call_args_after 1 -p | grep -q 'Tutor のリポジトリの決まりです' && echo yes || echo no)"
+assert_eq "${label}、Web を読む段に材料の置き場を伝える" "yes" "$(call_args_after 1 -p | grep -qF "$feed_dir" && echo yes || echo no)"
+assert_eq "${label}、Web を読む段のモデルは sonnet" "sonnet" "$(call_args_after 1 --model)"
+assert_eq "${label}、Web を読む段は Web を使え、MCP を読まない" "WebSearch,WebFetch,Read,Edit,Write,Glob,Grep yes" \
+  "$(call_args_after 1 --tools) $(call_has_flag 1 --strict-mcp-config)"
+assert_eq "${label}、Web を読む段は worktree で起動しない" "no" "$(call_log 1 | grep -q "^claude pwd=.*worktrees" && echo yes || echo no)"
+assert_eq "${label}、まとめる段は Tutor（仕入れ・まとめ）として起動する" "yes" "$(call_args_after 2 -p | head -n 1 | grep -q 'Tutor（仕入れ・まとめ）として起動された' && echo yes || echo no)"
+assert_eq "${label}、まとめる段に SKILL.md・digest.md・.claude/tutor.md を渡す" "yes yes yes" \
+  "$(call_args_after 2 -p | grep -q 'Tutor のスキルの本文です' && echo yes || echo no) $(call_args_after 2 -p | grep -q 'まとめる段の手順です' && echo yes || echo no) $(call_args_after 2 -p | grep -q 'Tutor のリポジトリの決まりです' && echo yes || echo no)"
+assert_eq "${label}、まとめる段のモデルは opus で、Bash も MCP も使わない" "opus Read,Edit,Write,Glob,Grep yes" \
+  "$(call_args_after 2 --model) $(call_args_after 2 --tools) $(call_has_flag 2 --strict-mcp-config)"
+copy="$tmp/feed-copy"
+assert_eq "${label}、まとめる段の置き場に調査メモ・動向・話題を置く" "yes yes yes" \
+  "$(grep -q 'ほかのサイトの調査メモ' "$copy/memo.md" 2>/dev/null && echo yes || echo no) $(grep -q '前の回の動向の本文' "$copy/trends.md" 2>/dev/null && echo yes || echo no) $(grep -q 'プロンプトキャッシュの保持時間' "$copy/topics.md" 2>/dev/null && echo yes || echo no)"
+assert_eq "${label}、まとめる段の置き場に、Web の材料を置かない" "no" "$(grep -rq '新しい項目の一覧です\|字幕の本文です' "$copy" 2>/dev/null && echo yes || echo no)"
+assert_eq "${label}の開始を、段ごとに残す" $'start\tTutor（仕入れ・調査）\nstart\tTutor（仕入れ・まとめ）' "$(cut -f3- "$CLAUDE_AUTO_DEV_STATE_DIR/events.tsv" | grep '^start')"
+trend_post=$(tutor_posts | sed -n 1p)
+topic_post=$(tutor_posts | sed -n 2p)
+assert_eq "${label}、先に動向 DB に回を足す" "$tds_trends" "$(echo "$trend_post" | jq -r '.parent.data_source_id')"
+assert_eq "${label}、回の名前・日付・件数を入れる" "2026-11-17 の動向 2026-11-17 7" \
+  "$(echo "$trend_post" | jq -r '[.properties["回"].title[0].text.content, .properties["日付"].date.start, (.properties["件数"].number | tostring)] | join(" ")')"
+assert_eq "${label}、回の分野は決まった値だけを入れる" '["Claude Code"]' "$(echo "$trend_post" | jq -c '[.properties["分野"].multi_select[].name]')"
+assert_eq "${label}、回の本文に頭の行を入れない" "yes no" "$(echo "$trend_post" | jq -r '.markdown' | grep -q '## 今週の動き' && echo yes || echo no) $(echo "$trend_post" | jq -r '.markdown' | grep -q '^件数:' && echo yes || echo no)"
+assert_eq "${label}、話題を学習 DB に候補として足し、動向の回につなぐ" "$tds_topics 候補 仕入れ new" \
+  "$(echo "$topic_post" | jq -r '[.parent.data_source_id, .properties["状態"].status.name, .properties["出どころ"].select.name, .properties["動向の回"].relation[0].id] | join(" ")')"
+assert_eq "${label}、うまくいったら見た項目の状態を移す" "tutor-feed --save $feed_dir" "$(feed_calls | sed -n 2p)"
+assert_eq "${label}、うまくいったら今日の日付を残す" "2026-11-17" "$(cat "$(tutor_last feed)" 2>/dev/null)"
+assert_eq "${label}、足した数をできごとに残す" "notice	Tutor（仕入れ）: 動向 1 件、話題 1 件" "$(cut -f3- "$CLAUDE_AUTO_DEV_STATE_DIR/events.tsv" | grep '^notice	Tutor')"
+assert_eq "${label}のあと、置き場を残さない" "no no" "$([ -e "$CLAUDE_AUTO_DEV_STATE_DIR/tutor/my-app" ] && echo yes || echo no) $([ -e "$feed_dir" ] && echo yes || echo no)"
+rm -f "$CLAUDE_AUTO_DEV_STATE_DIR/pace-last/my-app"
+run_feed
+assert_eq "仕入れの回は1日に1回まで" "1" "$(grep -c 'Tutor（仕入れ・調査）として起動された' "$FAKE_LOG")"
+
+# 金曜も仕入れの回にする。月曜はしない
+for day in fri mon; do
+  setup
+  enable_tutor
+  export CLAUDE_AUTO_DEV_NOW="${!day}"
+  run_feed
+  assert_eq "仕入れの回にする（${day}）" "$([ "$day" = fri ] && echo yes || echo no)" "$(grep -q 'Tutor（仕入れ・調査）として起動された' "$FAKE_LOG" && echo yes || echo no)"
+done
+
+# 材料を集められなくても、Web 検索だけで進める。状態は移さない
+setup
+enable_tutor
+export CLAUDE_AUTO_DEV_NOW="$tue"
+FAKE_FEED_EXIT=1 run_feed
+code=$?
+label="材料を集められなかった仕入れの回"
+assert_eq "${label}も成功で終わる" "0" "$code"
+assert_eq "${label}、Web を読む段に材料の置き場を伝えない" "no" "$(call_args_after 1 -p | grep -q '材料' && echo yes || echo no)"
+assert_eq "${label}、状態を移さない" "no" "$(feed_calls | grep -q -- '--save' && echo yes || echo no)"
+assert_eq "${label}も、今日の日付を残す" "2026-11-17" "$(cat "$(tutor_last feed)" 2>/dev/null)"
+
+# Web を読む段が調査メモを残さなかったら、まとめる段を起動せず、失敗として知らせる。状態も日付も残さない
+for miss in memo trend; do
+  setup
+  enable_tutor
+  export CLAUDE_AUTO_DEV_NOW="$tue"
+  if [ "$miss" = memo ]; then FAKE_RESEARCH_MEMO= run_feed; else FAKE_TUTOR_COPY= FAKE_TUTOR_TOPIC="$feed_text" "$bin/claude-auto-dev" "$repo" >/dev/null 2>&1; fi
+  code=$?
+  label="$([ "$miss" = memo ] && echo 調査メモ || echo trend.md)がない仕入れの回"
+  assert_eq "${label}は失敗で終わる" "yes" "$([ "$code" -ne 0 ] && echo yes || echo no)"
+  assert_eq "${label}、claude の起動の数" "$([ "$miss" = memo ] && echo 1 || echo 2)" "$(claude_calls)"
+  assert_eq "${label}、Notion に足さず、状態も日付も残さない" "0 no no" \
+    "$(tutor_posts | grep -c .) $(feed_calls | grep -q -- '--save' && echo yes || echo no) $([ -e "$(tutor_last feed)" ] && echo yes || echo no)"
+  assert_eq "${label}、Tutor の失敗として通知する" "yes" "$(cut -f2 "$CLAUDE_AUTO_DEV_STATE_DIR/notices/my-app.tsv" 2>/dev/null | grep -qx 'の Tutor が失敗' && echo yes || echo no)"
+  assert_eq "${label}、置き場を残さない" "no" "$([ -e "$CLAUDE_AUTO_DEV_STATE_DIR/tutor/my-app" ] && echo yes || echo no)"
+done
+
+# Notion に足せなかったら、ファイルを残して知らせる。重ねて足さないよう、状態と日付は残す
+setup
+enable_tutor
+export CLAUDE_AUTO_DEV_NOW="$tue"
+FAKE_NOTION_POST_FAIL=1 run_feed
+label="Notion に足せなかった仕入れの回"
+assert_eq "${label}、動向と話題のファイルを残す" "2" "$(find "$CLAUDE_AUTO_DEV_STATE_DIR/tutor-failed" -name '*.md' 2>/dev/null | wc -l | tr -d ' ')"
+assert_eq "${label}、通知する" "yes" "$(cut -f2 "$CLAUDE_AUTO_DEV_STATE_DIR/notices/my-app.tsv" 2>/dev/null | grep -qx 'の Tutor' && echo yes || echo no)"
+assert_eq "${label}も、状態を移し、日付を残す" "yes 2026-11-17" "$(feed_calls | grep -q -- '--save' && echo yes || echo no) $(cat "$(tutor_last feed)" 2>/dev/null)"
+
+# 仕入れの回に要るスキルのファイルがなければ、claude を起動しない
+setup
+enable_tutor
+export CLAUDE_AUTO_DEV_NOW="$tue"
+rm "$CLAUDE_AUTO_DEV_SKILLS_DIR/tutor/digest.md"
+run_feed
+assert_eq "digest.md がなければ claude を起動せず、材料も集めない" "0 0" "$(claude_calls) $(feed_calls | grep -c .)"
 
 [ "$failures" -eq 0 ] || exit 1
