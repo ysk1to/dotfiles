@@ -109,6 +109,17 @@ assert_eq "judge.md に、置き場の回は記録の本文にお題と調査メ
 assert_eq "judge.md に、置き場の回は ## 記録 を起動スクリプトが書くとある" "1" \
   "$(grep -c '置き場が渡されたときは書かない。起動スクリプトが' claude/skills/researcher/judge.md)"
 
+# Tutor の定期の回は、起動スクリプトが置き場のファイルを読んで動向 DB と学習 DB に足す。
+# 手順にファイルの名前と頭の行の形がないと、Claude が書いたものをスクリプトが読めないため
+for f in digest review; do
+  assert_eq "tutor の $f.md に、定期で動かすときの節がある" "1" \
+    "$(grep -c '^## 定期で動かすとき$' "claude/skills/tutor/$f.md")"
+  assert_eq "tutor の $f.md に、話題のファイルの頭の行の形がある" "1" \
+    "$(grep -c '`topics/01.md`、`02.md` ….*「話題: …」「分野: …」.*「出典: URL」' "claude/skills/tutor/$f.md")"
+done
+assert_eq "tutor の digest.md に、動向の回のファイルの頭の行の形がある" "1" \
+  "$(grep -c '`trend.md`: 動向の回。頭の行は「件数: 7」と「分野: ' claude/skills/tutor/digest.md)"
+
 # Tutor の仕入れ先の一覧の形を確かめ、問題のある行を1行1つで出す。問題がなければ何も出さない。
 # 仕入れのスクリプトがタブ区切りの3列（種類・名前・フィードの URL）で読むので、形が崩れると仕入れ先が黙って抜けるため
 check_tutor_sources() {
