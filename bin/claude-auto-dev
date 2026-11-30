@@ -28,7 +28,7 @@
 # Claude の結果は GitHub に反映しない。スキルがなければ、Claude を起動せずに Evaluator の失敗として知らせる。
 # .claude/tutor.md があれば、火・金に Tutor の仕入れの回を、日曜に振り返りの回を、1日に1回まで起動する。
 # tutor スキルの本文と段のファイル（digest.md・review.md）を共通の手順、.claude/tutor.md をリポジトリに固有の決まりとして渡す。
-# Notion は MCP で扱わず、このスクリプトが API で読み書きする（DB の ID は設定ファイル <リポジトリ名>.tutor）。
+# Notion は MCP で扱わず、このスクリプトが API で読み書きする（DB の ID は共通の設定ファイル tutor。本人の Notion の DB なので、どのリポジトリでも同じ）。
 # 使い方: claude-auto-dev <リポジトリのパス>
 # 設定ファイル: $CLAUDE_AUTO_DEV_CONFIG_DIR/<リポジトリ名>.md（既定 ~/.config/claude-auto-dev）
 
@@ -357,10 +357,10 @@ tutor_procedure() {
 $(skill_file tutor "$1.md")" role_rules=$(git -C "$repo" show "$base:.claude/tutor.md")
   fi
 }
-# Tutor の回に足りないもの（スキルのファイル、.tutor の3行、Keychain のトークン）があれば、その説明を tutor_problem に入れて 1 を返す。
+# Tutor の回に足りないもの（スキルのファイル、設定ファイル tutor の3行、Keychain のトークン）があれば、その説明を tutor_problem に入れて 1 を返す。
 # そろっていれば、DB の ID（tutor_trends・tutor_topics・tutor_devlog）とトークン（notion_token）を入れる
 tutor_missing() {
-  local f files=(SKILL.md review.md) conf="$config_dir/$name.tutor"
+  local f files=(SKILL.md review.md) conf="$config_dir/tutor"
   [ "$tutor_stage" != feed ] || files=(SKILL.md research.md digest.md)
   for f in "${files[@]}"; do
     if [ -z "$(skill_file tutor "$f")" ]; then
@@ -636,7 +636,7 @@ fi
 if [ "$mode" = evaluate ]; then
   use_role_procedure evaluator "の Evaluator が失敗" "" || exit 1
 fi
-# Tutor の回は、要るスキルのファイルと、Notion の設定（.tutor とトークン）がそろっているかを、起動の時刻を進める前に確かめる
+# Tutor の回は、要るスキルのファイルと、Notion の設定（設定ファイル tutor とトークン）がそろっているかを、起動の時刻を進める前に確かめる
 if [ "$mode" = tutor ]; then
   if ! tutor_missing; then
     echo "$tutor_problem" >> "$log"

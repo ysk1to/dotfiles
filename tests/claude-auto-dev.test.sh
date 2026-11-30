@@ -3138,7 +3138,7 @@ assert_eq "${label}は、Notion の MCP を禁止しない" "no" "$(has_line "$(
 
 # ---- Tutor の回 ----
 # リポジトリに .claude/tutor.md があれば、火・金（6時から）に仕入れの回を、日曜（6時から）に振り返りの回を、1日に1回まで起動する。
-# Notion は MCP で扱わず、起動スクリプトが API で読み書きする。DB の ID は設定ファイル <リポジトリ名>.tutor に置く（ID はどれも作り物）
+# Notion は MCP で扱わず、起動スクリプトが API で読み書きする。DB の ID は共通の設定ファイル tutor に置く（どのリポジトリでも同じ。ID はどれも作り物）
 tue=$(at '2026-11-17 07:00')
 mon=$(at '2026-11-16 07:00')
 sun=$(at '2026-11-22 07:00')
@@ -3175,7 +3175,7 @@ enable_tutor() {
   fake_tutor_skill
   push_claude_file tutor.md "Tutor のリポジトリの決まりです"
   fake_tutor_notion
-  printf 'trends=%s\ntopics=%s\ndevlog=%s\n' "$tds_trends" "$tds_topics" "$tds_devlog" > "$CLAUDE_AUTO_DEV_CONFIG_DIR/my-app.tutor"
+  printf 'trends=%s\ntopics=%s\ndevlog=%s\n' "$tds_trends" "$tds_topics" "$tds_devlog" > "$CLAUDE_AUTO_DEV_CONFIG_DIR/tutor"
   export FAKE_NOTION_TOKEN=fake-notion-token-for-test
   fake_tutor_feed
 }
@@ -3287,12 +3287,12 @@ assert_eq "${label}、話題のファイルを残す" "1" "$(find "$CLAUDE_AUTO_
 assert_eq "${label}、通知する" "yes" "$(cut -f2 "$CLAUDE_AUTO_DEV_STATE_DIR/notices/my-app.tsv" 2>/dev/null | grep -qx 'の Tutor' && echo yes || echo no)"
 assert_eq "${label}も、日付を残す" "2026-11-22" "$(cat "$(tutor_last review)" 2>/dev/null)"
 
-# .tutor かトークンがなければ、claude を起動せず、Tutor の失敗として知らせる
+# 設定ファイル tutor かトークンがなければ、claude を起動せず、Tutor の失敗として知らせる
 for miss in config token; do
   setup
   enable_tutor
   export CLAUDE_AUTO_DEV_NOW="$sun"
-  [ "$miss" = config ] && rm "$CLAUDE_AUTO_DEV_CONFIG_DIR/my-app.tutor"
+  [ "$miss" = config ] && rm "$CLAUDE_AUTO_DEV_CONFIG_DIR/tutor"
   [ "$miss" = token ] && export FAKE_NOTION_TOKEN=
   run_tutor
   label="Tutor の設定がない（${miss}）とき"
