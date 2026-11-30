@@ -1,0 +1,246 @@
+#!/bin/bash
+# Tutor の仕入れの材料を集める。claude/skills/tutor/sources.tsv の仕入れ先から、前回より新しい項目を出力のディレクトリに書く。
+# 使い方: claude-tutor-feed [--sources FILE] [--days N] [--max-items N] [--max-transcripts N] DIR
+#         claude-tutor-feed --save DIR
+#   DIR に作り直して書くもの（research.md が読む）:
+#     items.md:     新しい項目の一覧。1件ごとに種類・仕入れ先の名前・見出し・URL・日付・概要（2000字ほどまで）と、字幕や書き起こしのファイル名
+#     transcripts/: 講演の字幕（session。yt-dlp で英語の字幕を取り、時刻とタグと重なった行を外す）と、ポッドキャストの本文（podcast。RSS の content:encoded）
+#     seen.tsv:     次の状態（仕入れ先ごとに、見た中でいちばん新しい日時）。取れなかった仕入れ先は前の状態を残す
+#   --save DIR: DIR の seen.tsv を状態に移す。仕入れの回がうまくいってから呼ぶ（失敗した回の項目を、次の回にもう一度渡すため）
+#   --days: 状態がない、または状態より古い日時から数えるときに、何日前からを新しいとするか（既定 14）
+#   --max-items: 仕入れ先ごとの項目の上限（既定 10、新しい順）。--max-transcripts: 講演の仕入れ先ごとに字幕を取る数（既定 3、新しい順）
+# 取れなかった仕入れ先は items.md に書いて続け、すべて取れなかったときだけ終了コード 1 にする
+# 状態の場所は CLAUDE_TUTOR_STATE_DIR（既定 ~/.local/state/claude-tutor）、今の時刻は CLAUDE_TUTOR_NOW（テスト用）で変更できる
+
+state_dir="${CLAUDE_TUTOR_STATE_DIR:-$HOME/.local/state/claude-tutor}"
+now="${CLAUDE_TUTOR_NOW:-$(date +%s)}"
+sources="$(cd "$(dirname "$0")/.." && pwd)/claude/skills/tutor/sources.tsv"
+days=14
+max_items=10
+max_transcripts=3
+save=
+out=
+
+usage() {
+  echo "使い方: claude-tutor-feed [--sources FILE] [--days N] [--max-items N] [--max-transcripts N] DIR" >&2
+  echo "        claude-tutor-feed --save DIR" >&2
+  exit 2
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --sources) sources="$2"; shift 2 ;;
+    --days) days="$2"; shift 2 ;;
+    --max-items) max_items="$2"; shift 2 ;;
+    --max-transcripts) max_transcripts="$2"; shift 2 ;;
+    --save) save=1; shift ;;
+    -*) usage ;;
+    *) [ -z "$out" ] || usage; out="$1"; shift ;;
+  esac
+done
+[ -n "$out" ] || usage
+for n in "$days" "$max_items" "$max_transcripts"; do
+  case "$n" in ''|*[!0-9]*) echo "数には 0 以上の整数を指定してください" >&2; exit 2 ;; esac
+done
+
+if [ -n "$save" ]; then
+  [ -f "$out/seen.tsv" ] || { echo "次の状態がありません: $out/seen.tsv" >&2; exit 1; }
+  mkdir -p "$state_dir" && cp "$out/seen.tsv" "$state_dir/seen.tsv"
+  exit
+fi
+[ -f "$sources" ] || { echo "仕入れ先の一覧がありません: $sources" >&2; exit 1; }
+
+iso() { date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ; }
+floor=$(iso "$((now - days * 86400))")
+
+# 前の状態の、仕入れ先の日時を出す。なければ何も出さない
+prev_seen() {
+  [ -f "$state_dir/seen.tsv" ] || return 0
+  awk -F'\t' -v name="$1" '$1 == name { print $2; exit }' "$state_dir/seen.tsv"
+}
+
+# フィード（Atom か RSS）を読み、since より新しい項目を新しい順に max 件まで、JSON の1行1件で出す。
+# 最後の1行は、見た中でいちばん新しい日時（{"newest": ...}）。読めなければ終了コード 1
+parse_feed() { # ファイル 種類 since max
+  python3 -I - "$@" <<'EOF'
+import email.utils, html, json, re, sys, xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+
+path, kind, since, limit = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+A = "{http://www.w3.org/2005/Atom}"
+M = "{http://search.yahoo.com/mrss/}"
+C = "{http://purl.org/rss/1.0/modules/content/}"
+
+def utc(s):
+    s = (s or "").strip()
+    if not s:
+        return None
+    try:
+        d = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            d = email.utils.parsedate_to_datetime(s)
+        except (TypeError, ValueError):
+            return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=timezone.utc)
+    return d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def text(s):  # HTML を1行の文にする
+    s = html.unescape(re.sub(r"<[^>]+>", " ", s or ""))
+    return re.sub(r"\s+", " ", s).strip()
+
+def lines(s):  # HTML を段落ごとの行にする
+    s = re.sub(r"(?i)<br\s*/?>|</(p|div|li|h[1-6])>", "\n", s or "")
+    s = html.unescape(re.sub(r"<[^>]+>", " ", s))
+    out = [re.sub(r"[ \t\r\f\v]+", " ", l).strip() for l in s.split("\n")]
+    return "\n".join(l for l in out if l)
+
+def t(e, tag):
+    x = e.find(tag)
+    return x.text if x is not None and x.text else ""
+
+try:
+    root = ET.parse(path).getroot()
+except (ET.ParseError, OSError):
+    sys.exit(1)
+
+items = []
+if root.tag == A + "feed":
+    for e in root.findall(A + "entry"):
+        link = next((l.get("href") for l in e.findall(A + "link") if l.get("rel", "alternate") == "alternate"), "")
+        summary = t(e, A + "content") or t(e, M + "group/" + M + "description") or t(e, A + "summary")
+        items.append({"id": t(e, A + "id"), "title": text(t(e, A + "title")), "url": link,
+                      "date": utc(t(e, A + "published") or t(e, A + "updated")), "summary": text(summary), "body": ""})
+elif root.find("channel") is not None:
+    for e in root.find("channel").findall("item"):
+        items.append({"id": t(e, "guid") or t(e, "link"), "title": text(t(e, "title")), "url": t(e, "link").strip(),
+                      "date": utc(t(e, "pubDate")), "summary": text(t(e, "description")), "body": lines(t(e, C + "encoded"))})
+else:
+    sys.exit(1)
+
+items = [i for i in items if i["date"]]
+items.sort(key=lambda i: i["date"], reverse=True)
+for i in [i for i in items if i["date"] > since][:limit]:
+    if len(i["summary"]) > 2000:
+        i["summary"] = i["summary"][:2000] + "…"
+    print(json.dumps(i, ensure_ascii=False))
+print(json.dumps({"newest": items[0]["date"] if items else ""}))
+EOF
+}
+
+# WebVTT の字幕を文の行にする。時刻・番号・見出し・タグを外し、直前と同じ行（自動字幕の重なり）を外す
+vtt_text() {
+  sed -e 's/<[^>]*>//g' -e 's/&amp;/\&/g' -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&#39;/'"'"'/g' -e 's/&quot;/"/g' "$1" |
+    awk '
+      NR == 1 && /^WEBVTT/ { next }
+      /-->/ || /^[0-9]+$/ || /^(Kind|Language|NOTE)[: ]/ { next }
+      { gsub(/^[ \t]+|[ \t]+$/, "") }
+      $0 == "" || $0 == last { next }
+      { print; last = $0 }
+    '
+}
+
+# 講演の字幕を取り、文にして書く。取れなければ終了コード 1
+fetch_subtitles() { # 動画の URL 書く先
+  local d f
+  d=$(mktemp -d) || return 1
+  yt-dlp --skip-download --write-subs --write-auto-subs --sub-langs=en --sub-format=vtt --sleep-subtitles=5 \
+    --socket-timeout=30 --quiet --no-warnings -o "$d/sub" "$1" >/dev/null 2>&1
+  f=$(find "$d" -name '*.vtt' | head -1)
+  if [ -n "$f" ] && vtt_text "$f" > "$2" && [ -s "$2" ]; then
+    rm -rf "$d"
+    return 0
+  fi
+  rm -rf "$d" "$2"
+  return 1
+}
+
+rm -rf "$out"
+mkdir -p "$out/transcripts" || exit 1
+work=$(mktemp -d) || exit 1
+trap 'rm -rf "$work"' EXIT
+: > "$out/seen.tsv"
+: > "$work/items.md"
+: > "$work/missing.md"
+total=0 failed=0 count=0
+
+while IFS=$'\t' read -r kind name url; do
+  case "$kind" in ''|\#*) continue ;; esac
+  total=$((total + 1))
+  prev=$(prev_seen "$name")
+  since="$floor"
+  [ -n "$prev" ] && [[ "$prev" > "$since" ]] && since="$prev"
+  if ! curl -fsSL --max-time 60 "$url" > "$work/feed" 2>/dev/null ||
+    ! parse_feed "$work/feed" "$kind" "$since" "$max_items" > "$work/parsed" 2>/dev/null; then
+    echo "取れなかった仕入れ先: $name（$url）" >&2
+    echo "- ${name}（${url}）" >> "$work/missing.md"
+    failed=$((failed + 1))
+    [ -n "$prev" ] && printf '%s\t%s\n' "$name" "$prev" >> "$out/seen.tsv"
+    continue
+  fi
+
+  newest=$(tail -1 "$work/parsed" | jq -r '.newest')
+  next="$prev"
+  [ -n "$newest" ] && [[ "$newest" > "$next" ]] && next="$newest"
+  [ -n "$next" ] && printf '%s\t%s\n' "$name" "$next" >> "$out/seen.tsv"
+
+  slug=$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '-')
+  n=0
+  while IFS= read -r item; do
+    n=$((n + 1))
+    title=$(jq -r '.title' <<< "$item")
+    link=$(jq -r '.url' <<< "$item")
+    {
+      echo "## [$kind] $name: $title"
+      echo "- URL: $link"
+      echo "- 日付: $(jq -r '.date[0:10]' <<< "$item")"
+    } >> "$work/items.md"
+    case "$kind" in
+      session)
+        if [ "$n" -le "$max_transcripts" ]; then
+          file="transcripts/session-$slug-${link##*v=}.txt"
+          if fetch_subtitles "$link" "$out/$file"; then
+            echo "- 字幕: $file" >> "$work/items.md"
+          else
+            echo "- 字幕: 取れなかった" >> "$work/items.md"
+          fi
+        fi
+        ;;
+      podcast)
+        file="transcripts/podcast-$slug-$n.txt"
+        body=$(jq -r '.body' <<< "$item")
+        if [ -n "$body" ]; then
+          printf '%s\n' "$body" > "$out/$file"
+          echo "- 書き起こし: $file" >> "$work/items.md"
+        fi
+        ;;
+    esac
+    {
+      echo "- 概要:"
+      echo "  $(jq -r '.summary' <<< "$item")"
+      echo
+    } >> "$work/items.md"
+    count=$((count + 1))
+  done < <(sed '$d' "$work/parsed")
+done < "$sources"
+
+{
+  echo "# 仕入れの材料（$(date -r "$now" +%Y-%m-%d)）"
+  echo
+  echo "仕入れ先 ${total} 件のうち、取れたもの $((total - failed)) 件。新しい項目 ${count} 件。"
+  echo
+  if [ -s "$work/missing.md" ]; then
+    echo "取れなかった仕入れ先:"
+    cat "$work/missing.md"
+    echo
+  fi
+  if [ "$count" -eq 0 ]; then
+    echo "新しい項目はなかった。"
+  else
+    cat "$work/items.md"
+  fi
+} > "$out/items.md"
+
+[ "$total" -gt 0 ] && [ "$failed" -eq "$total" ] && exit 1
+exit 0
