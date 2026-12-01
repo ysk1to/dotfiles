@@ -222,6 +222,12 @@ assert_eq "出力のディレクトリがなければ使い方の誤り" 2 $?
 "$bin/claude-tutor-feed" --save "$tmp/none" 2>/dev/null
 assert_eq "--save で次の状態がなければ失敗する" 1 $?
 
+# bin へのリンク（~/bin → ~/dotfiles/bin のような）から呼んでも、既定でリポジトリの一覧を読む
+setup
+ln -s "$bin" "$tmp/linkbin"
+"$tmp/linkbin/claude-tutor-feed" "$out" 2>"$tmp/err"
+assert_eq "リンクから呼んでも既定の仕入れ先の一覧を見つける" "" "$(grep '仕入れ先の一覧がありません' "$tmp/err")"
+
 # 本物の仕入れ先の一覧を読める（種類が3つのどれか）
 assert_eq "claude/skills/tutor/sources.tsv の種類を読める" "" "$(grep -v '^#' claude/skills/tutor/sources.tsv | cut -f1 | grep -vxE 'release|session|podcast')"
 

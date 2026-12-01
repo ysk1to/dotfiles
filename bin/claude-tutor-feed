@@ -14,7 +14,7 @@
 
 state_dir="${CLAUDE_TUTOR_STATE_DIR:-$HOME/.local/state/claude-tutor}"
 now="${CLAUDE_TUTOR_NOW:-$(date +%s)}"
-sources="$(cd "$(dirname "$0")/.." && pwd)/claude/skills/tutor/sources.tsv"
+sources="$(cd -P "$(dirname "$0")/.." && pwd)/claude/skills/tutor/sources.tsv"
 days=14
 max_items=10
 max_transcripts=3
