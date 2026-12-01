@@ -667,6 +667,10 @@ tools="Bash,Read,Edit,Write,Glob,Grep,ToolSearch"
 extra_flags=()
 run_claude() {
   local model="$1" claude_pid watchdog rebuilds
+  # Claude Code 2.1.333 から、値を分けて渡したリストは起動を止めることがあるので、カンマでつないで1つの値にする
+  local allowed_list disallowed_list
+  allowed_list=$(IFS=,; echo "${allowed[*]}")
+  disallowed_list=$(IFS=,; echo "${disallowed[*]}")
   # 実行中の回の種類・Issue・ログと流れている出力の場所を、ロックに残す（ロックと一緒に消える）
   jq -n --arg mode "$mode" --argjson issue "${issue:-null}" --arg log "$log" --arg stream "$stream" --argjson at "$(date +%s)" \
     '{mode: $mode, issue: (if $mode == "implement" then $issue else null end), log: $log, stream: $stream, started_at: $at}' \
@@ -698,8 +702,8 @@ run_claude() {
     "${extra_flags[@]}" \
     --settings "$settings" \
     --add-dir "${add_dirs[@]}" \
-    --allowedTools "${allowed[@]}" \
-    --disallowedTools "${disallowed[@]}" \
+    --allowedTools "$allowed_list" \
+    --disallowedTools "$disallowed_list" \
     > "$stream" 2>> "$log" &
   claude_pid=$!
   (

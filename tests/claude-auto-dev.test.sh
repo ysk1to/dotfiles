@@ -503,13 +503,15 @@ assert_eq "失敗したら通知する" "1" "$(grep -c '^osascript' "$FAKE_LOG")
 assert_eq "通知にリポジトリ名を入れる" "yes" "$(grep '^osascript' "$FAKE_LOG" | grep -q 'my-app' && echo yes || echo no)"
 assert_eq "失敗しても worktree を消す" "1" "$(git -C "$repo" worktree list | wc -l | tr -d ' ')"
 
-# claude に渡したオプションのうち、flag の後ろに続く値（次の -- まで）を1行ずつ出す
+# claude に渡したオプションのうち、flag の後ろに続く値（次の -- まで）を1行ずつ出す。
+# ツールのリスト（--allowedTools・--disallowedTools）は1つの値をカンマで分けて1行ずつ出す
+split_tools() { if [ "$1" = --allowedTools ] || [ "$1" = --disallowedTools ]; then tr ',' '\n'; else cat; fi; }
 args_after() {
   awk -v flag="claude arg=$1" '
     $0 == flag { on = 1; next }
     on && /^claude arg=--/ { on = 0 }
     on && /^claude arg=/ { sub(/^claude arg=/, ""); print }
-  ' "$FAKE_LOG"
+  ' "$FAKE_LOG" | split_tools "$1"
 }
 has_line() {
   if printf '%s\n' "$1" | grep -qxF -- "$2"; then echo yes; else echo no; fi
@@ -536,6 +538,10 @@ assert_eq "Todoist に登録できる" "yes" "$(has_line "$allowed" 'mcp__claude
 assert_eq "リポジトリごとのツールを足せる" "yes" "$(has_line "$allowed" 'Bash(npm run test:unit)')"
 assert_eq "PR のマージを禁止する" "yes" "$(has_line "$disallowed" 'Bash(gh pr merge:*)')"
 assert_eq "プロンプトは先頭に渡す（後ろのオプションに飲み込まれない）" "claude arg=-p" "$(grep -m 1 '^claude arg=' "$FAKE_LOG")"
+# Claude Code 2.1.333 から、値を分けて渡したリストは起動を止めることがあるので、カンマでつないだ1つの値で渡す
+count_values() { awk -v flag="claude arg=$1" '$0 == flag { on = 1; next } on && /^claude arg=--/ { on = 0 } on && /^claude arg=/ { n++ } END { print n + 0 }' "$FAKE_LOG"; }
+assert_eq "使ってよいツールは1つの値で渡す" "1" "$(count_values --allowedTools)"
+assert_eq "禁止するツールは1つの値で渡す" "1" "$(count_values --disallowedTools)"
 
 # push と PR の作成は claude に許さず、起動スクリプトが行う（push 先を auto- のブランチに限るため）
 work="$CLAUDE_AUTO_DEV_STATE_DIR/worktrees/my-app"
@@ -1592,7 +1598,7 @@ push_old_explore() {
 }
 # N 回目の claude の呼び出しの記録
 call_log() { awk -v n="$1" '/^claude pwd=/ { i++ } i == n' "$FAKE_LOG"; }
-call_args_after() { call_log "$1" | awk -v flag="claude arg=$2" '$0 == flag { on = 1; next } on && /^claude arg=--/ { on = 0 } on { sub(/^claude arg=/, ""); print }'; }
+call_args_after() { call_log "$1" | awk -v flag="claude arg=$2" '$0 == flag { on = 1; next } on && /^claude arg=--/ { on = 0 } on { sub(/^claude arg=/, ""); print }' | split_tools "$2"; }
 ideas_dir() { echo "$CLAUDE_AUTO_DEV_STATE_DIR/ideas/my-app"; }
 # 案を出す段は書く道具（Notion のページの作成・Todoist の登録）を使えず、審査の段は開発ログの Notion のページだけを足せる。
 # 読む道具は、どちらの段にも今までどおり渡す。使い方: assert_researcher_tools <ラベル> <案を出す段の回> <審査の段の回>
