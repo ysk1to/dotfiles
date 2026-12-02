@@ -22,6 +22,7 @@ brew "tfenv"
 brew "uv"
 
 # -- 開発ツール ----------------------------------------------------------------
+brew "actionlint"
 brew "awscli"
 brew "jq"
 brew "mkcert"
