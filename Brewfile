@@ -1,7 +1,5 @@
 # 依存で入るだけのライブラリは書かない（brew bundle が自動で入れる）
 
-tap "sanemat/font"
-
 # -- shell / terminal ----------------------------------------------------------
 brew "fzf"
 brew "tmux"
@@ -39,7 +37,6 @@ brew "ffmpeg"
 brew "fontforge"
 brew "ghostscript"
 brew "imagemagick"
-brew "sanemat/font/ricty", args: ["with-powerline"]
 
 # -- その他 ----------------------------------------------------------------------
 brew "mas"
