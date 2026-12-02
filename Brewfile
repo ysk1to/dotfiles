@@ -22,6 +22,7 @@ brew "tfenv"
 brew "uv"
 
 # -- 開発ツール ----------------------------------------------------------------
+brew "actionlint"
 brew "awscli"
 brew "jq"
 brew "mkcert"
@@ -32,11 +33,12 @@ brew "serverless"
 brew "shellcheck"
 brew "yq"
 
-# -- 画像・動画・フォント --------------------------------------------------------
+# -- 画像・動画・PDF ------------------------------------------------------------
 brew "ffmpeg"
-brew "fontforge"
 brew "ghostscript"
 brew "imagemagick"
+brew "poppler"
+brew "yt-dlp"
 
 # -- その他 ----------------------------------------------------------------------
 brew "mas"
@@ -55,7 +57,6 @@ cask "font-hackgen-nerd"
 cask "google-chrome"
 cask "google-japanese-ime"
 cask "iterm2"
-cask "kindle"
 cask "notion"
 cask "omnifocus"
 cask "postman"
@@ -70,6 +71,7 @@ mas "1Password for Safari", id: 1569813296
 mas "GarageBand", id: 682658836
 mas "iMovie", id: 408981434
 mas "Keynote", id: 409183694
+mas "Kindle", id: 302584613
 mas "Magnet", id: 441258766
 mas "MARKETSPEED", id: 946680495
 mas "Numbers", id: 409203825
