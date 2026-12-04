@@ -12,3 +12,4 @@ release	vLLM	https://github.com/vllm-project/vllm/releases.atom
 session	AI Engineer	https://www.youtube.com/feeds/videos.xml?channel_id=UCLKPca3kwwd-B59HNr-_lvA
 session	Anthropic	https://www.youtube.com/feeds/videos.xml?channel_id=UCrDwWp7EBBv4NwvScIpBDOA
 podcast	Latent Space	https://www.latent.space/feed
+podcast	Hugging Face Blog	https://huggingface.co/blog/feed.xml
