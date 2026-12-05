@@ -43,13 +43,13 @@ log() { cat "$FAKE_LOG"; }
 # ---- 開く ----
 setup
 FAKE_WATCH=%7 "$bin/tmux-shell-toggle"
-assert_eq "監視のペインがあれば、その下に12行で開く" "yes" "$(has "$(log)" 'tmux split-window -P -F #{pane_id} -v -l 12 -t %7 -c /work/my-app')"
+assert_eq "監視のペインがあれば、その下に半分の高さ（50%）で開く" "yes" "$(has "$(log)" 'tmux split-window -P -F #{pane_id} -v -l 50% -t %7 -c /work/my-app')"
 assert_eq "開いたペインに印を付ける" "yes" "$(has "$(log)" 'tmux set -p -t %9 @scratch_shell 1')"
 assert_eq "カーソルを移すため、-d を付けずに割る" "no" "$(has "$(log)" 'split-window -d')"
 
 setup
 "$bin/tmux-shell-toggle"
-assert_eq "監視のペインがなければ、右下のペインの下に開く" "yes" "$(has "$(log)" 'tmux split-window -P -F #{pane_id} -v -l 12 -t {bottom-right} -c /work/my-app')"
+assert_eq "監視のペインがなければ、右下のペインの下に開く" "yes" "$(has "$(log)" 'tmux split-window -P -F #{pane_id} -v -l 50% -t {bottom-right} -c /work/my-app')"
 
 setup
 TMUX_SHELL_HEIGHT=8 FAKE_WATCH=%7 "$bin/tmux-shell-toggle"
