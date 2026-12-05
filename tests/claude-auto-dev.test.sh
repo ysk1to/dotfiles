@@ -83,6 +83,7 @@ fake_bin() {
   export FAKE_RESEARCH_MEMO='ほかのサイトの調査メモ' FAKE_RESEARCH_EXIT= FAKE_PLAN_DONE=
   export FAKE_SUMMARY_TEXT= FAKE_EVALUATE_EXIT= FAKE_DECISION_ISSUES= FAKE_EVAL_PRS=
   export FAKE_TUTOR_COPY= FAKE_TUTOR_TREND= FAKE_TUTOR_TOPIC= FAKE_TUTOR_EXIT= FAKE_PR_VIEW= FAKE_PR_DIFF=
+  export FAKE_CI_PRS= FAKE_RUN_LOG= FAKE_RUN_LOG_FAIL=
   # 偽の claude-bot-stats。呼ばれた引数を残し、--json なら JSON を、そうでなければテキストを返す
   export CLAUDE_AUTO_DEV_BOT_STATS="$tmp/bin/claude-bot-stats"
   printf '%s\n' '#!/bin/bash' 'echo "claude-bot-stats $*" >> "$FAKE_LOG"' \
@@ -183,8 +184,11 @@ case "$1 $2" in
     case "$*" in *"--json labels"*) echo "${FAKE_VIEW_LABELS-auto-in-progress}" ;; *) echo "$FAKE_ISSUE_VIEW" ;; esac ;;
   "api user") echo me ;;
   "pr list") case "$*" in *"--state merged"*) echo "$FAKE_MERGED_PRS" ;;
+    *headRefOid*) echo "gh pr list $*" >> "$FAKE_LOG"; echo "${FAKE_CI_PRS:-[]}" ;;
     *"--state all"*) echo "gh pwd=$PWD $*" >> "$FAKE_LOG"; echo "${FAKE_EVAL_PRS:-[]}" ;; *) echo "$FAKE_PRS" ;; esac ;;
   "pr edit") echo "gh pr edit $*" >> "$FAKE_LOG" ;;
+  "pr comment") for a in "$@"; do printf 'gh pr comment arg=%s\n' "${a//$'\n'/\\n}"; done >> "$FAKE_LOG" ;;
+  "run view") echo "gh run view $*" >> "$FAKE_LOG"; [ -z "$FAKE_RUN_LOG_FAIL" ] || exit 1; printf '%s\n' "$FAKE_RUN_LOG" ;;
   "pr view") echo "gh pr view $*" >> "$FAKE_LOG"; echo "$FAKE_PR_VIEW" ;;
   "pr diff") echo "gh pr diff $*" >> "$FAKE_LOG"; echo "$FAKE_PR_DIFF" ;;
   "pr create") printf 'gh pr create arg=%s\n' "$@" >> "$FAKE_LOG"; sed 's/^/gh pr create body=/' >> "$FAKE_LOG"
@@ -3703,5 +3707,102 @@ echo /somewhere/other-app > "$CLAUDE_AUTO_DEV_STATE_DIR/repos/other-app"
 usage 0.1 0.5
 run
 assert_eq "見通しに、各リポジトリの段階を添える" "yes" "$(events | grep '週の枠' | grep -qF '段階: my-app 保守、other-app 開発' && echo yes || echo no)"
+
+# CI（PR の自動レビューの Lint・テスト）で落ちた auto-dev の PR は、失敗したログの末尾を付けて Engineer に1回だけ直させる。
+# 落ちたかは、PR の checks ではなく、最後の自動レビューのコメントで見る（テストのステップは continue-on-error なので、checks は通って見える）
+ci_branch_push() { # PR のブランチ（auto-7-feature）をリモートに作り、先頭のコミットを返す
+  (cd "$tmp/seed" && git switch -q -c auto-7-feature && echo feature > feature.txt && git add feature.txt &&
+    git commit -qm feature && git push -q origin auto-7-feature && git switch -q main)
+  git -C "$repo" fetch -q origin
+  git -C "$tmp/origin.git" rev-parse refs/heads/auto-7-feature
+}
+ci_pr() { # ci_pr <版> <自動レビューの見出しの後ろの理由> [ラベル...]
+  jq -cn --arg sha "$1" --arg reason "$2" '[{number: 7, title: "🤖 [add] 機能を足す", body: "## 概要\n足す\n\nCloses #3",
+    url: "https://github.com/me/my-app/pull/7", headRefName: "auto-7-feature", headRefOid: $sha,
+    labels: ([{name: "auto-dev"}] + ($ARGS.positional | map({name: .}))),
+    comments: [{author: {login: "github-actions"}, body: ("## 自動レビュー: 要確認（マージしていません）\n\n- " + $reason + "\n\nレビューした版: `" + $sha + "`")}]}]' --args "${@:3}"
+}
+ci_failed_reason='フォーマットかテストが通りませんでした（[実行ログ](https://github.com/me/my-app/actions/runs/555)）'
+ci_run_log=$'test\tLint とテスト\tTESTFAIL: expected 1, got 2\ntest\tLint とテスト\t##[error]Process completed with exit code 1.\ntest\tPost actions/checkout\tAFTERERR\nreview\tマージするか決める\tREVIEWJOB'
+pr_comments() { sed -n 's/^gh pr comment arg=//p' "$FAKE_LOG"; }
+in_prompt() { claude_prompt | grep -qF -- "$1" && echo yes || echo no; }
+
+setup
+ci_sha=$(ci_branch_push)
+FAKE_CI_PRS=$(ci_pr "$ci_sha" "$ci_failed_reason") FAKE_RUN_LOG="$ci_run_log" FAKE_CLAUDE_BRANCH=auto-7-feature \
+  FAKE_CLAUDE_COMMIT=1 FAKE_DECISION_TEXT= FAKE_PR_TEXT='テストの期待値の元になる値を直した' run
+assert_eq "CI で落ちた PR を直すときは、成功で終わる" "0" "$?"
+assert_eq "CI で落ちた PR を直すときは、claude を1回起動する" "1" "$(claude_calls)"
+assert_eq "CI で落ちた PR を直すときは、PR のブランチから始める" "$ci_sha" "$(claude_head)"
+assert_eq "CI で落ちた PR を直すときは、Issue に着手しない" "no" "$(issue_edits | grep -q -- '--add-label auto-in-progress' && echo yes || echo no)"
+assert_eq "失敗した実行のログを取る" "yes" "$(grep -qxF 'gh run view run view 555 --log' "$FAKE_LOG" && echo yes || echo no)"
+assert_eq "失敗したログの末尾をプロンプトに入れる" "yes" "$(in_prompt 'TESTFAIL: expected 1, got 2')"
+assert_eq "レビューのジョブのログは入れない" "no" "$(in_prompt 'REVIEWJOB')"
+assert_eq "最後のエラーより後ろ（後片付け）のログは入れない" "no" "$(in_prompt 'AFTERERR')"
+assert_eq "直す PR の番号とブランチをプロンプトで伝える" "yes" "$(claude_prompt | grep -F 'PR #7' | grep -qF 'auto-7-feature' && echo yes || echo no)"
+assert_eq "PR の本文をプロンプトに入れる" "yes" "$(in_prompt 'Closes #3')"
+assert_eq "直させる前に、直させた印のラベルを付ける" "yes" "$(grep -qxF 'gh pr edit pr edit 7 --add-label auto-ci-fixed' "$FAKE_LOG" && echo yes || echo no)"
+assert_eq "直したコミットを、PR のブランチに push する" "yes" "$(git -C "$tmp/origin.git" show auto-7-feature:README.md | grep -qx change && echo yes || echo no)"
+assert_eq "直したコミットは、PR のブランチの続きにする" "yes" "$(git -C "$tmp/origin.git" merge-base --is-ancestor "$ci_sha" auto-7-feature && echo yes || echo no)"
+assert_eq "直したら、何を直したかを目印つきで PR にコメントする" "yes" "$(pr_comments | grep '^🤖 自動開発ワークフロー' | grep -qF 'テストの期待値の元になる値を直した' && echo yes || echo no)"
+assert_eq "PR を新しく作らない" "0" "$(grep -c '^gh pr create' "$FAKE_LOG")"
+
+# 直させた印のある PR がまた落ちたら、直させずに本人に回す。知らせるのは、同じ版について1回だけ
+setup
+ci_sha=$(ci_branch_push)
+export FAKE_CI_PRS
+FAKE_CI_PRS=$(ci_pr "$ci_sha" "$ci_failed_reason" auto-ci-fixed)
+FAKE_RUN_LOG="$ci_run_log" run
+assert_eq "直させた印のある PR は、もう直させない" "no" "$(grep -q '^claude head=' "$FAKE_LOG" && [ "$(claude_head)" = "$ci_sha" ] && echo yes || echo no)"
+assert_eq "直させた印のある PR があっても、Issue には着手する" "yes" "$(issue_edits | grep -q -- '--add-label auto-in-progress' && echo yes || echo no)"
+assert_eq "直しても落ちたら、通知する" "yes" "$(grep '^osascript' "$FAKE_LOG" | grep -qF 'PR #7' && echo yes || echo no)"
+assert_eq "直しても落ちたら、PR にも目印つきでコメントする" "yes" "$(pr_comments | grep -q '^🤖 自動開発ワークフロー' && echo yes || echo no)"
+rerun
+assert_eq "同じ版について、くり返し知らせない" "0" "$(grep '^osascript' "$FAKE_LOG" | grep -cF 'PR #7')"
+unset FAKE_CI_PRS
+
+# 自動レビューの結果がいまの版のものでなければ（直して push したあと、レビューの途中）、直させない
+setup
+ci_sha=$(ci_branch_push)
+FAKE_CI_PRS=$(ci_pr 0123456789abcdef "$ci_failed_reason" | jq -c --arg sha "$ci_sha" '.[0].headRefOid = $sha') FAKE_RUN_LOG="$ci_run_log" run
+assert_eq "古い版のレビューの結果では、直させない" "no" "$(grep -q 'auto-ci-fixed' "$FAKE_LOG" && echo yes || echo no)"
+
+# テストが通らなかったのではない要確認（人の判断が要る、など）は、直させない
+setup
+ci_sha=$(ci_branch_push)
+FAKE_CI_PRS=$(ci_pr "$ci_sha" 'レビューで、人の判断が必要と判定されました') FAKE_RUN_LOG="$ci_run_log" run
+assert_eq "テストが通らなかったのでなければ、直させない" "no" "$(grep -q 'auto-ci-fixed' "$FAKE_LOG" && echo yes || echo no)"
+assert_eq "テストが通らなかったのでなければ、ログも取らない" "no" "$(grep -q '^gh run view' "$FAKE_LOG" && echo yes || echo no)"
+
+# ログを取れなければ、直させた回に数えず（印を付けず）、いつもの Issue の回にする
+setup
+ci_sha=$(ci_branch_push)
+FAKE_CI_PRS=$(ci_pr "$ci_sha" "$ci_failed_reason") FAKE_RUN_LOG_FAIL=1 run
+assert_eq "ログを取れなければ、直させた印を付けない" "no" "$(grep -q 'auto-ci-fixed' "$FAKE_LOG" && echo yes || echo no)"
+assert_eq "ログを取れなければ、Issue に着手する" "yes" "$(issue_edits | grep -q -- '--add-label auto-in-progress' && echo yes || echo no)"
+
+# 直せないと判断待ちのファイルを書いたら、その中身を PR にコメントして本人に回す。push はしない
+setup
+ci_sha=$(ci_branch_push)
+FAKE_CI_PRS=$(ci_pr "$ci_sha" "$ci_failed_reason") FAKE_RUN_LOG="$ci_run_log" FAKE_CLAUDE_BRANCH=auto-7-feature \
+  FAKE_DECISION_TEXT='MySQL のテストの落ち方が手元で再現できない' run
+assert_eq "直せないときは、その理由を PR にコメントする" "yes" "$(pr_comments | grep -qF 'MySQL のテストの落ち方が手元で再現できない' && echo yes || echo no)"
+assert_eq "直せないときは、通知する" "yes" "$(grep '^osascript' "$FAKE_LOG" | grep -qF 'PR #7' && echo yes || echo no)"
+assert_eq "直せないときは、push しない" "$ci_sha" "$(git -C "$tmp/origin.git" rev-parse auto-7-feature)"
+
+# 使用量の上限で止まったら、直させた回に数えない（印を外し、解除のあとに直させる）
+setup
+ci_sha=$(ci_branch_push)
+FAKE_CI_PRS=$(ci_pr "$ci_sha" "$ci_failed_reason") FAKE_RUN_LOG="$ci_run_log" FAKE_CLAUDE_BRANCH=auto-7-feature \
+  FAKE_USAGE_LIMIT=$((wed + 3600)) run
+assert_eq "上限で止まったら、直させた印を外す" "yes" "$(grep -qxF 'gh pr edit pr edit 7 --remove-label auto-ci-fixed' "$FAKE_LOG" && echo yes || echo no)"
+
+# コミットせずに直したと書いたら、push せずに本人に回す
+setup
+ci_sha=$(ci_branch_push)
+FAKE_CI_PRS=$(ci_pr "$ci_sha" "$ci_failed_reason") FAKE_RUN_LOG="$ci_run_log" FAKE_CLAUDE_BRANCH=auto-7-feature \
+  FAKE_DECISION_TEXT= FAKE_PR_TEXT='直した' run
+assert_eq "直すコミットがなければ、失敗で終わる" "1" "$?"
+assert_eq "直すコミットがなければ、PR にコメントして本人に回す" "yes" "$(pr_comments | grep -qF 'コミットがありません' && echo yes || echo no)"
 
 [ "$failures" -eq 0 ] || exit 1
