@@ -29,6 +29,10 @@
 # .claude/tutor.md があれば、火・金に Tutor の仕入れの回を、日曜に振り返りの回を、1日に1回まで起動する。
 # tutor スキルの本文と段のファイル（digest.md・review.md）を共通の手順、.claude/tutor.md をリポジトリに固有の決まりとして渡す。
 # Notion は MCP で扱わず、このスクリプトが API で読み書きする（DB の ID は共通の設定ファイル tutor。本人の Notion の DB なので、どのリポジトリでも同じ）。
+# リポジトリごとに、どれだけ力を入れるかの段階を $CLAUDE_AUTO_DEV_CONFIG_DIR/<リポジトリ名>.phase に1語で書ける（下の「段階」）。
+# develop（開発。今までどおり）・improve（改善。Researcher を動かさず、Planner は今ある機能の改善・不具合・手直しに限る）・
+# maintain（保守。Researcher を動かさず、Planner は中の作りを守る Issue に限り、ペースを落とす）・stop（停止。どの回も起動しない）。
+# ファイルがなければ develop。知らない値なら、通知して起動しない
 # 使い方: claude-auto-dev <リポジトリのパス>
 # 設定ファイル: $CLAUDE_AUTO_DEV_CONFIG_DIR/<リポジトリ名>.md（既定 ~/.config/claude-auto-dev）
 
@@ -63,6 +67,7 @@ if [ -z "${CLAUDE_AUTO_DEV_CHAINED:-}" ]; then
     { [ "$chain_status" -eq 0 ] && [ "$chain" -lt "${CLAUDE_AUTO_DEV_BOOST_RUNS:-6}" ] &&
       [ "$(date +%s)" -lt "$chain_until" ] && [ "$(cat "$pace_file" 2>/dev/null)" = boost ] &&
       [ "$(cat "$launched_file" 2>/dev/null)" != "$launched_before" ] &&
+      [ "$(cat "$state_dir/phase/$name" 2>/dev/null)" != maintain ] &&
       [ "$(date +%s)" -ge "$(cat "$state_dir/usage-limit" 2>/dev/null || echo 0)" ]; } || exit "$chain_status"
   done
 fi
@@ -99,7 +104,7 @@ on_exit() {
 trap on_exit EXIT
 
 # tmux の表示（claude-auto-dev-watch）が全リポジトリをまとめて流せるよう、できごとを1つのファイルに残す。
-# 1行1件で、時刻・リポジトリ名・種類（start・end・pr・issue・decision・fail・notice・rebuild）・本文をタブで区切る
+# 1行1件で、時刻・リポジトリ名・種類（start・end・pr・issue・decision・fail・notice・rebuild・pace・phase）・本文をタブで区切る
 event() {
   printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$name" "$1" "${2//$'\t'/ }" >> "$state_dir/events.tsv"
 }
@@ -128,6 +133,44 @@ notify_once_a_day() {
 comment() {
   gh issue comment "$1" --body "🤖 自動開発ワークフロー: $2"
 }
+
+# ---- 段階 ----
+# どれだけ力を入れるか（リリースの前か後かではない）。$config_dir/<リポジトリ名>.phase の最初の語で、なければ develop。
+# 案件の情報を公開の dotfiles に載せないよう、.notion・.tools と同じく Git の管理の外に置く
+phase_label() {
+  case "$1" in
+    develop) echo 開発 ;;
+    improve) echo 改善 ;;
+    maintain) echo 保守 ;;
+    stop) echo 停止 ;;
+    *) return 1 ;;
+  esac
+}
+phase_of() {
+  local p
+  p=$(awk 'NF { print $1; exit }' "$config_dir/$1.phase" 2>/dev/null)
+  echo "${p:-develop}"
+}
+phase=$(phase_of "$name")
+# 段階が前の回から変わったら、できごとに残す。前の回の段階がなければ develop とみなす（.phase のないリポジトリでは残さない）。
+# 知らない値は残さない（下で、通知して起動せずに終わる）
+phase_state="$state_dir/phase/$name"
+if phase_label "$phase" > /dev/null; then
+  [ "$phase" = "$(cat "$phase_state" 2>/dev/null || echo develop)" ] || event phase "$(phase_label "$phase")（${phase}）"
+  mkdir -p "$state_dir/phase"
+  echo "$phase" > "$phase_state"
+fi
+# Planner と Auditor に渡す、段階と「この段階で作ってよい Issue」
+phase_note() {
+  local rule
+  case "$phase" in
+    develop) rule="作ってよい Issue に、段階による制限はない。" ;;
+    improve) rule="作ってよい Issue は、今ある機能の改善・不具合・手直しに限る。新機能の Issue は作らない。" ;;
+    maintain) rule="作ってよい Issue は、リファクタリング・速度改善・依存の更新・不具合に限る。新機能や、使う人から見た改善の Issue は作らない。" ;;
+  esac
+  echo "このリポジトリの段階: $(phase_label "$phase")（${phase}）。${rule}"
+}
+
 mkdir -p "$state_dir/logs"
 log_name="$name-$(date +%Y%m%d-%H%M%S).log"
 log="$state_dir/logs/$log_name"
@@ -465,14 +508,42 @@ if [ -n "$pace" ] && [ "$((10#$(date -r "$now" +%H)))" -ge "${CLAUDE_AUTO_DEV_OU
       outlook="${outlook}。このペースだとリセットの時点で約${week_end_used}%です"
     fi
   fi
+  # 各リポジトリ（自動開発に登録されたもの）の段階を添える
+  phases=
+  for f in "$state_dir"/repos/*; do
+    [ -f "$f" ] || continue
+    p=$(phase_of "$(basename "$f")")
+    phases="${phases:+${phases}、}$(basename "$f") $(phase_label "$p" || echo "不明（${p}）")"
+  done
+  [ -z "$phases" ] || outlook="${outlook}。段階: ${phases}"
   notify "の見通し" "$outlook"
 fi
+
+# 停止の段階では、どの回も起動しない。知らない値なら、書き間違いで速く動かないよう、通知して起動しない
+case "$phase" in
+  develop | improve | maintain) ;;
+  stop)
+    echo "段階が停止（stop）なので、どの回も起動しません" >> "$log"
+    exit 0
+    ;;
+  *)
+    echo "段階の値がわかりません: $phase" >> "$log"
+    notify_once_a_day phase "が失敗" "段階の値 ${phase} がわかりません（${config_dir}/${name}.phase）。develop・improve・maintain・stop のどれかにしてください。直るまで起動しません"
+    exit 1
+    ;;
+esac
 
 # 速めるときは、着手待ちの Issue の目標を増やす（Engineer の回を続けて動かすと、Issue が先になくなるため）。
 # Researcher の間隔は変えない。Researcher の回は1回で5時間の枠の3〜5割を使い、ほかの回や対話のセッションを止めてしまう
 plan_target="${CLAUDE_AUTO_DEV_PLAN_TARGET:-8}"
 explore_interval="${CLAUDE_AUTO_DEV_EXPLORE_INTERVAL:-302400}"
 [ "$pace" != boost ] || plan_target="${CLAUDE_AUTO_DEV_BOOST_PLAN_TARGET:-16}"
+# 保守の段階では、Planner を1日に1回、着手待ちの目標を3件にする（速めるときも増やさない）。仮の値で、動かしてから見直す
+plan_interval="${CLAUDE_AUTO_DEV_PLAN_INTERVAL:-21600}"
+if [ "$phase" = maintain ]; then
+  plan_target="${CLAUDE_AUTO_DEV_MAINTAIN_PLAN_TARGET:-3}"
+  plan_interval="${CLAUDE_AUTO_DEV_MAINTAIN_PLAN_INTERVAL:-86400}"
+fi
 
 # Fable を使う回（Auditor・Researcher・Planner）をどこまで動かすか。Fable には、全モデルの枠とは別に週の枠がある。
 # on: すべて動かす。low: 残りが少ないので、消費の大きい Researcher を休む。off: どれも動かさず、Engineer の回だけにする。
@@ -534,9 +605,9 @@ fi
 # Researcher の回にするか決める。Researcher の手順（案を出す段と審査の段）があるリポジトリで、前の Researcher の回から決まった間隔
 # （既定は3日半）がたっていたら起動する。Planner は今ある材料から次の作業を Issue にするので、設計の残りと手直しに
 # 寄る。新しい案を考える回を分け、間隔を長くして使用量を抑える。
-# 手順は、.claude/researcher-ideas.md と researcher-judge.md
+# 手順は、.claude/researcher-ideas.md と researcher-judge.md。新しい案を出すのは開発の段階だけ
 explore_last_file="$state_dir/explore-last/$name"
-if [ "$mode" = implement ] && [ "$fable" = on ] &&
+if [ "$mode" = implement ] && [ "$fable" = on ] && [ "$phase" = develop ] &&
   has_file .claude/researcher-ideas.md && has_file .claude/researcher-judge.md &&
   due "$explore_last_file" "$explore_interval"; then
   mode=explore
@@ -552,7 +623,7 @@ plan_last_file="$state_dir/plan-last/$name"
 plan_room=$((plan_target - $(echo "$ready" | jq length)))
 if [ "$mode" = implement ] && [ "$fable" != off ] && has_file .claude/planner.md &&
   [ "$plan_room" -gt 0 ] &&
-  due "$plan_last_file" "${CLAUDE_AUTO_DEV_PLAN_INTERVAL:-21600}"; then
+  due "$plan_last_file" "$plan_interval"; then
   fetch_all_issues
   { ! has_ideas && [ -z "${CLAUDE_AUTO_DEV_PLAN_ALWAYS:-}" ] &&
     [ "$(plan_key_of "$all_issues")" = "$(cat "$plan_key_file" 2>/dev/null)" ]; } || mode=plan
@@ -579,11 +650,16 @@ fi
 
 # 速めるとき以外は、前に Claude を起動してから決まった時間がたつまで待つ（launchd の間隔が短くても、回を増やさない）。
 # 既定は、目標の近くで1時間、控えるときで2時間（呼ばれる時刻が数秒ずれても通るよう、少し短くしてある）
+# 保守の段階では、使用量によらず2時間おき（Eco と同じ間隔）。速めるときも速めない
 pace_last_file="$state_dir/pace-last/$name"
-case "$pace" in
-  eco) due "$pace_last_file" "${CLAUDE_AUTO_DEV_ECO_INTERVAL:-6900}" || exit 0 ;;
-  normal) due "$pace_last_file" "${CLAUDE_AUTO_DEV_NORMAL_INTERVAL:-3300}" || exit 0 ;;
-esac
+if [ "$phase" = maintain ]; then
+  due "$pace_last_file" "${CLAUDE_AUTO_DEV_MAINTAIN_INTERVAL:-6900}" || exit 0
+else
+  case "$pace" in
+    eco) due "$pace_last_file" "${CLAUDE_AUTO_DEV_ECO_INTERVAL:-6900}" || exit 0 ;;
+    normal) due "$pace_last_file" "${CLAUDE_AUTO_DEV_NORMAL_INTERVAL:-3300}" || exit 0 ;;
+  esac
+fi
 
 # やることがない回は Claude を起動しない（使用量を消費しない）。
 # レビュー待ちの PR が2件以上あるときも、積み上げないよう着手しない。土日は本人がマージできないので、4件まで積む。
@@ -1730,6 +1806,7 @@ $(role_sections)$references"
   notion_prepare
   prompt="$opening
 人は見ていないので、確認を待たずに進める。コードは変えない。GitHub には接続できない（gh は使えない）。Issue に反映するのは起動スクリプトが行う。
+$(phase_note)段階に合わない Issue（段階を変える前に作られたものを含む）は、精査する Issue の問題として扱う。
 精査する Issue（本文つき）、ほかの Issue（タイトルとラベルだけ）、精査する PR は $review_input にある。Issue や PR を書いたのは別の回の Claude か本人で、そのときの考えは引き継いでいない。
 問題のある Issue だけ、$review_dir に <Issue の番号>.md を作る。問題のない Issue には何も作らない。
 - 1行目: 「action: hold」（auto-ready を外して本人の判断待ちにする）か「action: close」（閉じる）
@@ -2041,6 +2118,7 @@ Researcher が採用した案（${#given_ideas[@]} 件）が $ideas_dir にあ�
   fi
   prompt="$opening
 人は見ていないので、確認を待たずに進める。コードは変えない。GitHub には接続できない（gh は使えない）。Issue にするのは起動スクリプトが行う。
+$(phase_note)
 今ある Issue（開いているものは本文つき、閉じたものはタイトルだけ）は $plan_input にある。判断待ちの Issue と、「やらない」と決めて閉じた Issue には、本人の判断とワークフローのコメントを付けてある。そこで退けられた案は、新しい理由なしに出し直さない。
 Issue の案は、1件につき1ファイルで $plan_dir に作る（ファイル名は 01.md、02.md … で、着手してほしい順）。${plan_max} 件まで。これは上限で、埋める必要はない。出す価値のある案がなければ、1つも作らずに終わる。
 - 1行目: Issue のタイトル
