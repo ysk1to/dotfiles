@@ -51,7 +51,8 @@ setup() {
 
 # 偽の claude・gh・osascript。gh は FAKE_ISSUES・FAKE_PRS の JSON を返す。
 # FAKE_ALL_ISSUES_AFTER があれば、Issue を作ったあとの全件の一覧にそれを返す。FAKE_CREATE_FAIL があれば Issue の作成に失敗する。
-# claude は FAKE_CLAUDE_BRANCH のブランチを作り、FAKE_CLAUDE_COMMIT=1 ならコミットし、
+# claude は FAKE_CLAUDE_BRANCH のブランチを作り（そのブランチで起動されたらそのまま使い）、FAKE_CLAUDE_COMMIT=1 ならコミットし、
+# FAKE_CLAUDE_DIRTY=1 ならコミットしない変更（wip.txt）を残し、
 # FAKE_PR_TEXT があれば PR のファイルに、FAKE_DECISION_TEXT があれば判断待ちのファイルに書く。
 # 起動したときに読むだけの場所（state の refs）にあったファイルを、claude refs= に残す。
 # 企画の回（CLAUDE_AUTO_DEV_PLAN_DIR がある）では、FAKE_PLAN_TEXT を FAKE_PLAN_COUNT 個の Issue のファイルに書く。
@@ -75,7 +76,7 @@ fake_bin() {
   mkdir -p "$tmp/bin"
   export PATH="$tmp/bin:$PATH" FAKE_LOG="$tmp/fake.log"
   export FAKE_ISSUES='[{"number":1,"labels":[{"name":"auto-ready"}]}]' FAKE_PRS='[]' FAKE_CLAUDE_EXIT=0
-  export FAKE_CLAUDE_BRANCH=auto-1-test FAKE_CLAUDE_COMMIT=0 FAKE_PR_TEXT= FAKE_DECISION_TEXT='A と B のどちらにするか'
+  export FAKE_CLAUDE_BRANCH=auto-1-test FAKE_CLAUDE_COMMIT=0 FAKE_CLAUDE_DIRTY= FAKE_PR_TEXT= FAKE_DECISION_TEXT='A と B のどちらにするか'
   export FAKE_CLAUDE_SLEEP= FAKE_STALE='[]' FAKE_GH_FAIL= FAKE_NO_RESULT= FAKE_STREAM=
   export FAKE_LABELS='[]' FAKE_MERGED_PRS='[]' FAKE_REVIEW_NEW=0 FAKE_REVIEW_FILES= FAKE_REVIEW_EXIT= FAKE_REVIEW_TEXT=$'action: hold\n仕様が足りない'
   export FAKE_ALL_ISSUES_AFTER= FAKE_CREATE_FAIL= FAKE_USAGE_LIMIT= FAKE_FABLE_LIMIT= FAKE_FABLE_CREDITS= FAKE_BLOCKED='[]' FAKE_CREATE_SEQ= FAKE_PLAN_TEXT_2=
@@ -136,8 +137,9 @@ elif [ -n "$CLAUDE_AUTO_DEV_PLAN_DIR" ]; then
   [ -z "$FAKE_PLAN_TEXT_2" ] || printf '%s\n' "$FAKE_PLAN_TEXT_2" > "$CLAUDE_AUTO_DEV_PLAN_DIR/02.md"
   [ -z "$FAKE_PLAN_DONE" ] || : > "$CLAUDE_AUTO_DEV_PLAN_DIR/done"
 else
-  git switch -q -c "$FAKE_CLAUDE_BRANCH"
+  [ "$(git branch --show-current)" = "$FAKE_CLAUDE_BRANCH" ] || git switch -q -C "$FAKE_CLAUDE_BRANCH"
   if [ "$FAKE_CLAUDE_COMMIT" = 1 ]; then echo change >> README.md && git commit -qam change; fi
+  [ "$FAKE_CLAUDE_DIRTY" != 1 ] || echo wip > wip.txt
   [ -z "$FAKE_PR_TEXT" ] || printf '%s\n' "$FAKE_PR_TEXT" > "$CLAUDE_AUTO_DEV_PR_FILE"
   [ -z "$FAKE_DECISION_TEXT" ] || printf '%s\n' "$FAKE_DECISION_TEXT" > "$CLAUDE_AUTO_DEV_DECISION_FILE"
 fi
@@ -569,9 +571,9 @@ assert_eq "プロンプトで PR のファイルの場所を伝える" "yes" "$(
 assert_eq "PR のファイルは書けるようにする" "yes" "$(has_line "$(args_after --allowedTools)" "Edit(/$CLAUDE_AUTO_DEV_STATE_DIR/pr/my-app.md)")"
 assert_eq "PR を作ったらファイルを消す" "no" "$([ -e "$CLAUDE_AUTO_DEV_STATE_DIR/pr/my-app.md" ] && echo yes || echo no)"
 
-# PR のファイルがなければ（判断待ちで止まったなど）、push しない
+# PR のファイルがなければ、push しない（判断待ちで止まったときは、下の「作業を残す」のとおり push する）
 setup
-FAKE_CLAUDE_COMMIT=1 "$bin/claude-auto-dev" "$repo" >/dev/null 2>&1
+FAKE_CLAUDE_COMMIT=1 FAKE_DECISION_TEXT= "$bin/claude-auto-dev" "$repo" >/dev/null 2>&1
 assert_eq "PR のファイルがなければ push しない" "no" "$(git -C "$tmp/origin.git" rev-parse -q --verify refs/heads/auto-1-test >/dev/null && echo yes || echo no)"
 assert_eq "PR のファイルがなければ PR を作らない" "0" "$(grep -c '^gh pr create' "$FAKE_LOG")"
 
@@ -623,16 +625,79 @@ FAKE_ISSUES='[{"number":2,"labels":[{"name":"auto-ready"},{"name":"in-progress"}
 assert_eq "対話のセッションが作業中の Issue を飛ばして次を選ぶ" "yes" "$(issue_edits | grep -qxF 'gh issue edit issue edit 4 --remove-label auto-ready --add-label auto-in-progress' && echo yes || echo no)"
 assert_eq "対話のセッションが作業中の Issue には触らない" "no" "$(issue_edits | grep -q 'edit 2 ' && echo yes || echo no)"
 
-# claude が判断待ちのファイルを書いたら、その中身をコメントし、needs-decision にする。push はしない
+# claude が判断待ちのファイルを書いたら、その中身をコメントし、needs-decision にする。PR は作らない
 setup
 FAKE_CLAUDE_COMMIT=1 FAKE_DECISION_TEXT='キャッシュを何日持つか決めてください' "$bin/claude-auto-dev" "$repo" >/dev/null 2>&1
 assert_eq "判断待ちで止まっても成功で終わる" "0" "$?"
 assert_eq "判断待ちのファイルの中身をコメントする" "yes" "$(comments | grep -qF 'キャッシュを何日持つか決めてください' && echo yes || echo no)"
 assert_eq "判断待ちのコメントにも目印を付ける" "2" "$(comments | grep -c '^🤖 自動開発ワークフロー: ')"
 assert_eq "判断待ちなら needs-decision に付け替える" "yes" "$(issue_edits | grep -qxF 'gh issue edit issue edit 1 --remove-label auto-in-progress --add-label needs-decision' && echo yes || echo no)"
-assert_eq "判断待ちなら push しない" "no" "$(git -C "$tmp/origin.git" rev-parse -q --verify refs/heads/auto-1-test >/dev/null && echo yes || echo no)"
+assert_eq "判断待ちなら PR を作らない" "0" "$(grep -c '^gh pr create' "$FAKE_LOG")"
 assert_eq "判断待ちのファイルは書けるようにする" "yes" "$(has_line "$(args_after --allowedTools)" "Edit(/$CLAUDE_AUTO_DEV_STATE_DIR/decision/my-app.md)")"
 assert_eq "判断待ちのファイルの場所をプロンプトで伝える" "yes" "$(grep -qF "$CLAUDE_AUTO_DEV_STATE_DIR/decision/my-app.md" "$FAKE_LOG" && echo yes || echo no)"
+
+# 判断待ちで止まった回の作業は捨てずに、auto- のブランチを push して残し、コメントにブランチの名前を書く。
+# 再開の回（判断が出て auto-ready に戻った Issue）は、main からではなくそのブランチから始める
+remote_has() { git -C "$tmp/origin.git" rev-parse -q --verify "refs/heads/$1" >/dev/null && echo yes || echo no; }
+remote_sha() { git -C "$tmp/origin.git" rev-parse "refs/heads/$1"; }
+rerun() { rm -f "$CLAUDE_AUTO_DEV_STATE_DIR/pace-last/my-app"; : > "$FAKE_LOG"; "$bin/claude-auto-dev" "$repo" >/dev/null 2>&1; }
+claude_head() { grep '^claude head=' "$FAKE_LOG" | cut -d= -f2; }
+claude_prompt() { sed -n '/^claude arg=-p$/,/^claude arg=--/p' "$FAKE_LOG"; }
+
+setup
+FAKE_CLAUDE_COMMIT=1 "$bin/claude-auto-dev" "$repo" >/dev/null 2>&1
+assert_eq "判断待ちで止まったら、コミットのある auto- のブランチを push して残す" "yes" "$(remote_has auto-1-test)"
+assert_eq "判断待ちのコメントに、残したブランチの名前を書く" "yes" "$(comments | grep -F '判断をお願いします' | grep -qF 'auto-1-test' && echo yes || echo no)"
+left_sha=$(remote_sha auto-1-test)
+FAKE_CLAUDE_COMMIT=0 rerun
+assert_eq "再開の回は、残したブランチから始める" "$left_sha" "$(claude_head)"
+assert_eq "再開の回は、前の回の作業がブランチにあるとプロンプトで伝える" "yes" "$(claude_prompt | grep -F '前の回の作業' | grep -qF 'auto-1-test' && echo yes || echo no)"
+
+# コミットのない auto- のブランチで、変更もなく止まったら、push しない（残す作業がない）
+setup
+"$bin/claude-auto-dev" "$repo" >/dev/null 2>&1
+assert_eq "作業がなければ、判断待ちでもブランチを push しない" "no" "$(remote_has auto-1-test)"
+assert_eq "作業がなければ、コメントにブランチの名前を書かない" "no" "$(comments | grep -qF 'auto-1-test' && echo yes || echo no)"
+main_sha=$(git -C "$tmp/seed" rev-parse HEAD)
+rerun
+assert_eq "残したブランチがなければ、再開の回も main から始める" "$main_sha" "$(claude_head)"
+assert_eq "残したブランチがなければ、前の回の作業を伝えない" "no" "$(claude_prompt | grep -qF '前の回の作業' && echo yes || echo no)"
+
+# コミットしていない変更は、WIP としてコミットしてから push する
+setup
+FAKE_CLAUDE_DIRTY=1 "$bin/claude-auto-dev" "$repo" >/dev/null 2>&1
+assert_eq "コミットしていない変更も、WIP のコミットにして残す" "wip" "$(git -C "$tmp/origin.git" show auto-1-test:wip.txt 2>/dev/null)"
+assert_eq "WIP のコミットだとわかるメッセージにする" "yes" "$(git -C "$tmp/origin.git" log -1 --format=%s auto-1-test | grep -qF '[wip]' && echo yes || echo no)"
+
+# 残したブランチより main が進んでいたら、main の上に載せ直してから始める
+setup
+FAKE_CLAUDE_COMMIT=1 "$bin/claude-auto-dev" "$repo" >/dev/null 2>&1
+(cd "$tmp/seed" && echo other > other.txt && git add other.txt && git commit -qm other && git push -q origin main)
+main_sha=$(git -C "$tmp/seed" rev-parse HEAD)
+FAKE_CLAUDE_COMMIT=0 rerun
+head=$(claude_head)
+assert_eq "main が進んでいたら、main の上に載せ直す" "yes" "$(git -C "$repo" merge-base --is-ancestor "$main_sha" "$head" 2>/dev/null && echo yes || echo no)"
+assert_eq "載せ直しても、前の回の作業は残る" "yes" "$(git -C "$repo" show "$head:README.md" 2>/dev/null | grep -qx change && echo yes || echo no)"
+
+# 載せ直しがぶつかったら、ブランチを使わず main から作り直し、前のブランチの名前だけを伝える
+setup
+FAKE_CLAUDE_COMMIT=1 "$bin/claude-auto-dev" "$repo" >/dev/null 2>&1
+(cd "$tmp/seed" && echo conflict >> README.md && git commit -qam conflict && git push -q origin main)
+main_sha=$(git -C "$tmp/seed" rev-parse HEAD)
+FAKE_CLAUDE_COMMIT=0 rerun
+assert_eq "載せ直しがぶつかったら、main から始める" "$main_sha" "$(claude_head)"
+assert_eq "載せ直しがぶつかったら、作り直したことと前のブランチの名前を伝える" "yes" "$(claude_prompt | grep -F 'ぶつかった' | grep -qF 'auto-1-test' && echo yes || echo no)"
+
+# 再開の回で PR にしたら、載せ直したブランチを push して PR を作り、残したブランチの記録を消す
+setup
+FAKE_CLAUDE_COMMIT=1 "$bin/claude-auto-dev" "$repo" >/dev/null 2>&1
+(cd "$tmp/seed" && echo other > other.txt && git add other.txt && git commit -qm other && git push -q origin main)
+main_sha=$(git -C "$tmp/seed" rev-parse HEAD)
+FAKE_CLAUDE_COMMIT=1 FAKE_DECISION_TEXT= FAKE_PR_TEXT=$'🤖 [fix] 直した\n## 概要\n直した' rerun
+assert_eq "再開の回でも PR を作る" "1" "$(grep -c '^gh pr create arg=create' "$FAKE_LOG")"
+assert_eq "載せ直したブランチを push する" "yes" "$(git -C "$tmp/origin.git" merge-base --is-ancestor "$main_sha" "$(remote_sha auto-1-test)" && echo yes || echo no)"
+FAKE_CLAUDE_COMMIT=0 FAKE_PR_TEXT= FAKE_DECISION_TEXT='A と B のどちらにするか' rerun
+assert_eq "PR にしたあとは、残したブランチから始めない" "$main_sha" "$(claude_head)"
 
 # 何も残さずに終わったとき・claude が失敗したとき・PR にできないときは、needs-decision にして知らせる。
 # auto-ready に戻すと、同じ失敗を毎回くり返して使用量を消費するため
