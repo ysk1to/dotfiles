@@ -274,7 +274,38 @@ prepare_worktree() {
   [ "$work_created" = no ] || return 0
   cleanup
   work_created=yes
+  [ "$mode" != implement ] || ! resume_worktree || return 0
   git -C "$repo" worktree add -q --detach "$work" "$base"
+}
+# 判断待ちで止まった Engineer の回が残したブランチ。Issue ごとに、ブランチの名前を1行で持つ。
+# リモートを auto-<番号>- で探さないのは、閉じた PR のブランチなど、続きにしてはいけないものを拾わないため
+kept_branch_file() { echo "$state_dir/kept-branch/$name/$issue"; }
+# 再開の回: 残したブランチがリモートにあれば、そこから worktree を作り、基準のブランチの上に載せ直す
+# （どれだけ遅れていても載せ直す。遅れの大きさで分けると、線の引き方に根拠がないため）。
+# 載せ直しがぶつかったら、ブランチを使わずに基準のブランチから作り直す（前の作業は、プロンプトでブランチの名前だけ伝える）。
+# 作ったら 0、基準のブランチから作るときは 1 を返す。プロンプトに足す文は resume_note に入れる
+resume_worktree() {
+  local kept
+  resume_note='' kept_before=''
+  kept=$(cat "$(kept_branch_file)" 2>/dev/null)
+  case "$kept" in auto-*) ;; *) return 1 ;; esac
+  kept_before=$kept
+  git -C "$repo" rev-parse -q --verify "refs/remotes/origin/$kept" > /dev/null || return 1
+  git -C "$repo" worktree add -q -B "$kept" "$work" "origin/$kept" || return 1
+  if git -C "$work" rebase -q "$base" >> "$log" 2>&1; then
+    resume_note="
+前の回の作業がブランチ $kept にある（判断待ちで止まった回のもの）。いまの worktree はそのブランチで、最新の $base の上に載せ直してある。
+コミットされた作業を読み、本人の判断（Issue のコメント）に沿って続きを進める。PR にするときも、このブランチにコミットする。"
+    return 0
+  fi
+  git -C "$work" rebase --abort >> "$log" 2>&1
+  git -C "$repo" worktree remove --force "$work" 2>/dev/null
+  git -C "$repo" worktree prune
+  git -C "$repo" branch -q -D "$kept" 2>/dev/null
+  resume_note="
+前の回の作業がブランチ $kept にあるが、最新の $base の上に載せ直すとぶつかったので、$base から作り直した。
+前の回の作業は git log $base..origin/$kept や git diff $base...origin/$kept で読める。参考にして、いまの $base の上で進める。"
+  return 1
 }
 # go.mod のあるディレクトリごとに go list -m を動かし、失敗したところがあれば「<ディレクトリ>: <エラーの1行目>」を出して 0 を返す。
 # go.mod があるのに go コマンドがないときも同じ。どこも通れば 1 を返す
@@ -2177,6 +2208,30 @@ $(cat "$config")$embedded"
 fi
 
 # ---- Engineer の回 ----
+# 前の回に残したブランチ（kept_before）へ push するときに付ける引数。載せ直したり作り直したりしたブランチは、
+# リモートのものと履歴が分かれるので、前の回に残したままのものに限って上書きしてよいことにする。ほかのブランチには何も付けない
+kept_lease() {
+  [ "$1" = "${kept_before:-}" ] || return 0
+  git rev-parse -q --verify "origin/$1" > /dev/null || return 0
+  echo "--force-with-lease=refs/heads/$1:$(git rev-parse "origin/$1")"
+}
+# 判断待ちで止まった回の作業を、auto- のブランチに残して push する。コミットしていない変更は、捨てずに WIP としてコミットする
+# （.gitignore のものは入らない）。残したらブランチの名前を出して 0 を返し、再開の回のために記録する。
+# auto- のブランチでないときや、基準のブランチから進んだ作業がないときは、何もせずに 1 を返す
+keep_decision_branch() {
+  local branch
+  branch=$(git branch --show-current)
+  case "$branch" in auto-*) ;; *) return 1 ;; esac
+  if [ -n "$(git status --porcelain)" ]; then
+    { git add -A && git commit -q --no-verify -m "🤖 [wip] 判断待ちで止まった時点の作業（再開の回が引き継ぐ）"; } >> "$log" 2>&1 || return 1
+  fi
+  [ "$(git rev-list --count "$base..HEAD")" -gt 0 ] || return 1
+  # shellcheck disable=SC2046 # kept_lease は空か1語
+  git push -q $(kept_lease "$branch") origin "HEAD:refs/heads/$branch" >> "$log" 2>&1 || return 1
+  mkdir -p "$(dirname "$(kept_branch_file)")"
+  echo "$branch" > "$(kept_branch_file)"
+  echo "$branch"
+}
 # うまくいかなかったら Issue を判断待ちにし、通知で知らせる。auto-ready に戻すと、同じ失敗を毎回くり返して
 # 使用量を消費するため。コメントには手元のパスを書かない。終了コードは2つ目の引数（既定 1）
 fail() {
@@ -2237,6 +2292,7 @@ else
   issue_where="Issue の本文とコメントは $issue_file にある。"
   embedded=
 fi
+read_first="$read_first${resume_note:-}"
 # 読むだけの場所: <リポジトリ名>.refs に書いたリポジトリ（1行に1つ、パス）の、リモートの既定のブランチの中身を取り出して渡す
 # （ほかのリポジトリのコードを、実物で読ませるため）。本人の作業ツリーを渡さないのは、.env のような Git 管理外の
 # ファイルや、書きかけの変更を読ませないため。編集は許さず、回が終わったら消す
@@ -2314,12 +2370,19 @@ if [ -f "$pr_file" ] && [ -f "$decision_file" ]; then
   fail "PR のファイルと判断待ちのファイルの両方が残っていました"
 fi
 
-# 判断待ち: 中身をコメントして needs-decision にする。Todoist への登録は claude が済ませている
+# 判断待ち: 中身をコメントして needs-decision にする。Todoist への登録は claude が済ませている。
+# 作業は捨てずに、auto- のブランチを push して残す（再開の回がそこから始める。keep_decision_branch）
 if [ -f "$decision_file" ]; then
+  kept_note=
+  if kept=$(keep_decision_branch); then
+    kept_note="
+
+前の回の作業をブランチ \`$kept\` に残しました。判断のあとの回は、このブランチから始めます。"
+  fi
   {
     comment "$issue" "判断をお願いします。
 
-$(cat "$decision_file")" &&
+$(cat "$decision_file")$kept_note" &&
       gh issue edit "$issue" --remove-label auto-in-progress --add-label needs-decision
   } >> "$log" 2>&1 || exit 1
   rm -f "$decision_file"
@@ -2341,12 +2404,13 @@ esac
 labels=(--label auto-dev)
 [ -n "$CLAUDE_AUTO_DEV_AUTO_MERGE" ] || labels+=(--label no-auto-merge)
 pr_title=$(head -n 1 "$pr_file")
+# shellcheck disable=SC2046 # kept_lease は空か1語
 pr_url=$({
-  git push -q -u origin "HEAD:refs/heads/$branch" >&2 &&
+  git push -q -u $(kept_lease "$branch") origin "HEAD:refs/heads/$branch" >&2 &&
     tail -n +2 "$pr_file" | gh pr create --head "$branch" --title "$pr_title" --body-file - "${labels[@]}"
 } 2>> "$log") || fail "push か PR の作成に失敗しました"
 echo "$pr_url" >> "$log"
 event pr "#${pr_url##*/} $pr_title"
-rm -f "$pr_file"
+rm -f "$pr_file" "$(kept_branch_file)"
 # PR になったら作業中の印を外す。auto-in-progress が残るのは、回が途中で止まったときだけになる
 gh issue edit "$issue" --remove-label auto-in-progress >> "$log" 2>&1
