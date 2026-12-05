@@ -3423,4 +3423,220 @@ rm "$CLAUDE_AUTO_DEV_SKILLS_DIR/tutor/digest.md"
 run_feed
 assert_eq "digest.md がなければ claude を起動せず、材料も集めない" "0 0" "$(claude_calls) $(feed_calls | grep -c .)"
 
+# ---- 段階（開発・改善・保守・停止） ----
+# リポジトリごとに $config_dir/<リポジトリ名>.phase に1語で書く。ファイルがなければ develop（今までどおり）
+set_phase() { printf '%s\n' "$1" > "$CLAUDE_AUTO_DEV_CONFIG_DIR/my-app.phase"; }
+explored() { grep -q 'Researcher（案を出す段）' "$FAKE_LOG" 2>/dev/null && echo yes || echo no; }
+in_log() { grep -qF -- "$1" "$FAKE_LOG" 2>/dev/null && echo yes || echo no; }
+phase_events() { grep -c '	my-app	phase	' "$CLAUDE_AUTO_DEV_STATE_DIR/events.tsv" 2>/dev/null; }
+# 前の節が続けてよい時間を 0 にしたままなので、既定に戻す
+unset CLAUDE_AUTO_DEV_BOOST_WINDOW
+
+# .phase がなければ、今までどおり（探索する・企画は8件まで・1時間おき）
+setup
+enable_explore
+usage 0.1 0.5
+run
+assert_eq ".phase がなければ、探索する" "yes" "$(explored)"
+setup
+enable_plan
+export FAKE_ISSUES; FAKE_ISSUES=$(ready_issues 7)
+usage 0.1 0.5
+run
+assert_eq ".phase がなければ、着手待ちが8件未満なら企画する" "fable" "$(args_after --model)"
+setup
+usage 0.1 0.5
+run
+echo $(($(date +%s) - 3400)) > "$(pace_last)"
+run
+assert_eq ".phase がなければ、1時間たてば起動する" "2" "$(claude_calls)"
+setup
+export CLAUDE_AUTO_DEV_BOOST_RUNS=3 CLAUDE_AUTO_DEV_NOW="$sat"
+usage 0.1 0.3
+run
+assert_eq ".phase がなければ、速めるときは続けて動かす" "3" "$(claude_calls)"
+
+# 開発（develop）は、ファイルがないときと同じ
+setup
+set_phase develop
+enable_explore
+usage 0.1 0.5
+run
+assert_eq "開発の段階では、探索する" "yes" "$(explored)"
+setup
+set_phase develop
+enable_plan
+FAKE_ISSUES='[]' run
+assert_eq "開発の段階の企画には、段階を渡す" "yes" "$(in_log 'このリポジトリの段階: 開発（develop）')"
+
+# 改善（improve）は、探索しない。企画は今のペースで、新機能の Issue を作らないよう伝える
+setup
+set_phase improve
+enable_explore
+usage 0.1 0.5
+run
+assert_eq "改善の段階では、探索しない" "no" "$(explored)"
+assert_eq "改善の段階で探索しない回は、実装の回にする" "opus" "$(args_after --model)"
+setup
+set_phase improve
+enable_plan
+export FAKE_ISSUES; FAKE_ISSUES=$(ready_issues 7)
+usage 0.1 0.5
+run
+assert_eq "改善の段階でも、着手待ちが8件未満なら企画する" "fable" "$(args_after --model)"
+assert_eq "改善の段階の企画には、段階を渡す" "yes" "$(in_log 'このリポジトリの段階: 改善（improve）')"
+assert_eq "改善の段階の企画には、新機能の Issue を作らないと伝える" "yes" "$(in_log '新機能の Issue は作らない')"
+setup
+set_phase improve
+usage 0.1 0.5
+run
+run
+assert_eq "改善の段階でも、目標の近くでは1時間に1回" "1" "$(claude_calls)"
+echo $(($(date +%s) - 3400)) > "$(pace_last)"
+run
+assert_eq "改善の段階でも、1時間たてば起動する" "2" "$(claude_calls)"
+setup
+set_phase improve
+export CLAUDE_AUTO_DEV_BOOST_RUNS=3 CLAUDE_AUTO_DEV_NOW="$sat"
+usage 0.1 0.3
+run
+assert_eq "改善の段階でも、速めるときは続けて動かす" "3" "$(claude_calls)"
+
+# 保守（maintain）は、探索しない。企画は1日に1回・着手待ちの目標は3件、実装は2時間おきで、速めない
+setup
+set_phase maintain
+enable_explore
+usage 0.1 0.5
+run
+assert_eq "保守の段階では、探索しない" "no" "$(explored)"
+setup
+set_phase maintain
+enable_plan
+export FAKE_ISSUES; FAKE_ISSUES=$(ready_issues 2)
+usage 0.1 0.5
+run
+assert_eq "保守の段階では、着手待ちが3件未満なら企画する" "fable" "$(args_after --model)"
+assert_eq "保守の段階の企画には、段階を渡す" "yes" "$(in_log 'このリポジトリの段階: 保守（maintain）')"
+assert_eq "保守の段階の企画には、作ってよい Issue を伝える" "yes" "$(in_log 'リファクタリング・速度改善・依存の更新・不具合に限る')"
+setup
+set_phase maintain
+enable_plan
+export FAKE_ISSUES; FAKE_ISSUES=$(ready_issues 3)
+usage 0.1 0.5
+run
+assert_eq "保守の段階では、着手待ちが3件あれば企画しない" "opus" "$(args_after --model)"
+setup
+set_phase maintain
+enable_plan
+export FAKE_ISSUES; FAKE_ISSUES=$(ready_issues 3)
+export CLAUDE_AUTO_DEV_NOW="$sat"
+usage 0.1 0.3
+run
+assert_eq "保守の段階では、リセット前の24時間も着手待ちの目標を増やさない" "opus" "$(args_after --model)"
+setup
+set_phase maintain
+enable_plan
+export FAKE_ISSUES; FAKE_ISSUES=$(ready_issues 1)
+mkdir -p "$(dirname "$(plan_last)")"
+echo $(($(date +%s) - 50000)) > "$(plan_last)"
+usage 0.1 0.5
+run
+assert_eq "保守の段階では、前の企画から1日たつまで企画しない" "opus" "$(args_after --model)"
+setup
+set_phase maintain
+enable_plan
+export FAKE_ISSUES; FAKE_ISSUES=$(ready_issues 1)
+mkdir -p "$(dirname "$(plan_last)")"
+echo $(($(date +%s) - 86400)) > "$(plan_last)"
+usage 0.1 0.5
+run
+assert_eq "保守の段階では、前の企画から1日たてば企画する" "fable" "$(args_after --model)"
+setup
+set_phase maintain
+usage 0.1 0.5
+run
+echo $(($(date +%s) - 3400)) > "$(pace_last)"
+run
+assert_eq "保守の段階では、目標の近くでも1時間では起動しない" "1" "$(claude_calls)"
+echo $(($(date +%s) - 7000)) > "$(pace_last)"
+run
+assert_eq "保守の段階では、2時間たてば起動する" "2" "$(claude_calls)"
+setup
+set_phase maintain
+run
+run
+assert_eq "保守の段階では、使用率の読みがなくても2時間おき" "1" "$(claude_calls)"
+setup
+set_phase maintain
+export CLAUDE_AUTO_DEV_NOW="$sat"
+usage 0.1 0.3
+run
+run
+assert_eq "保守の段階では、リセット前の24時間も呼ばれるたびには起動しない" "1" "$(claude_calls)"
+setup
+set_phase maintain
+export CLAUDE_AUTO_DEV_BOOST_RUNS=3 CLAUDE_AUTO_DEV_NOW="$sat"
+usage 0.1 0.3
+run
+assert_eq "保守の段階では、速めるときも続けて動かさない" "1" "$(claude_calls)"
+
+# 停止（stop）は、どの回も起動しない
+setup
+set_phase stop
+enable_plan
+enable_explore
+usage 0.1 0.5
+run
+assert_eq "停止の段階で見送った回は成功で終わる" "0" "$?"
+assert_eq "停止の段階では、どの回も起動しない" "0" "$(claude_calls)"
+setup
+set_phase stop
+export CLAUDE_AUTO_DEV_BOOST_RUNS=3 CLAUDE_AUTO_DEV_NOW="$sat"
+usage 0.1 0.3
+run
+assert_eq "停止の段階では、リセット前の24時間も起動しない" "0" "$(claude_calls)"
+
+# 知らない値なら、通知して、その回は起動しない（書き間違いで速く動かないように）
+setup
+set_phase fast
+usage 0.1 0.5
+run
+assert_eq "段階が知らない値なら、起動しない" "0" "$(claude_calls)"
+assert_eq "段階が知らない値なら、値と場所を通知する" "yes" "$(grep -q 'fast.*my-app.phase' "$CLAUDE_AUTO_DEV_STATE_DIR/notices/my-app.tsv" 2>/dev/null && echo yes || echo no)"
+run
+assert_eq "段階が知らない値の通知は、同じ文なら1日に1回まで" "1" "$(grep -c '段階の値 fast がわかりません' "$CLAUDE_AUTO_DEV_STATE_DIR/notices/my-app.tsv" 2>/dev/null)"
+
+# 精査の回に段階を渡し、段階に合わない Issue を見つけられるようにする
+setup
+set_phase improve
+enable_review
+usage 0.1 0.5
+FAKE_ALL_ISSUES="$planned" run
+assert_eq "精査の回に、段階を渡す" "yes" "$(in_log 'このリポジトリの段階: 改善（improve）')"
+assert_eq "精査の回に、段階に合わない Issue を問題として扱うよう伝える" "yes" "$(in_log '段階に合わない Issue')"
+
+# 段階が前の回から変わったら、できごとに残す
+setup
+set_phase improve
+usage 0.1 0.5
+run
+assert_eq "段階が変わったら、できごとに残す" "1" "$(phase_events)"
+assert_eq "できごとに段階の名前と値を書く" "yes" "$(grep -qF '	my-app	phase	改善（improve）' "$CLAUDE_AUTO_DEV_STATE_DIR/events.tsv" && echo yes || echo no)"
+echo 0 > "$(pace_last)"
+run
+assert_eq "段階が変わらなければ、できごとに残さない" "1" "$(phase_events)"
+set_phase maintain
+echo 0 > "$(pace_last)"
+run
+assert_eq "改善から保守に変えたら、できごとに残す" "2" "$(phase_events)"
+
+# 1日1回の見通しの通知に、各リポジトリの段階を添える
+setup
+set_phase maintain
+mkdir -p "$CLAUDE_AUTO_DEV_STATE_DIR/repos"
+echo /somewhere/other-app > "$CLAUDE_AUTO_DEV_STATE_DIR/repos/other-app"
+usage 0.1 0.5
+run
+assert_eq "見通しに、各リポジトリの段階を添える" "yes" "$(events | grep '週の枠' | grep -qF '段階: my-app 保守、other-app 開発' && echo yes || echo no)"
+
 [ "$failures" -eq 0 ] || exit 1
