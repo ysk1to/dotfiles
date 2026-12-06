@@ -64,6 +64,9 @@ setup() {
 # FAKE_JUDGE_EXIT があればその終了コードで終わる。
 # 精査の回（CLAUDE_AUTO_DEV_REVIEW_DIR がある）では、FAKE_REVIEW_FILES の番号のファイルに FAKE_REVIEW_TEXT を書き、
 # FAKE_REVIEW_NEW 個の new-0N.md に FAKE_PLAN_TEXT を書き、FAKE_REVIEW_EXIT があればその終了コードで終わる。
+# 全体の回（CLAUDE_AUTO_DEV_SWEEP_DIR がある）では、FAKE_SWEEP_NEW 個の new-NN.md に FAKE_SWEEP_TEXT を書き、
+# FAKE_SWEEP_TEXT_2 があれば new-02.md に書き、FAKE_SWEEP_DEVLOG があれば開発ログのファイル（devlog.md）に書き、
+# FAKE_SWEEP_EXIT があればその終了コードで終わる。
 # Tutor の回（CLAUDE_AUTO_DEV_TUTOR_DIR がある）では、FAKE_TUTOR_COPY があれば起動したときの置き場をそこに写し、
 # FAKE_TUTOR_TREND があれば trend.md に、FAKE_TUTOR_TOPIC があれば topics/01.md に書き、FAKE_TUTOR_EXIT があればその終了コードで終わる。
 # Evaluator の回（CLAUDE_AUTO_DEV_EVALUATE_DIR がある）では、FAKE_SUMMARY_TEXT があれば summary.md に書き、
@@ -84,6 +87,8 @@ fake_bin() {
   export FAKE_SUMMARY_TEXT= FAKE_EVALUATE_EXIT= FAKE_DECISION_ISSUES= FAKE_EVAL_PRS=
   export FAKE_TUTOR_COPY= FAKE_TUTOR_TREND= FAKE_TUTOR_TOPIC= FAKE_TUTOR_EXIT= FAKE_PR_VIEW= FAKE_PR_DIFF=
   export FAKE_CI_PRS= FAKE_RUN_LOG= FAKE_RUN_LOG_FAIL=
+  export FAKE_SWEEP_NEW=0 FAKE_SWEEP_TEXT_2= FAKE_SWEEP_DEVLOG= FAKE_SWEEP_EXIT=
+  export FAKE_SWEEP_TEXT=$'🤖 [fix] 列の名前をそろえる\nlabels: auto-ready\nkind: 1 境目の食い違い\nconfidence: high\n## 背景\n書く側と読む側で列の名前が違う'
   # 偽の claude-bot-stats。呼ばれた引数を残し、--json なら JSON を、そうでなければテキストを返す
   export CLAUDE_AUTO_DEV_BOT_STATS="$tmp/bin/claude-bot-stats"
   printf '%s\n' '#!/bin/bash' 'echo "claude-bot-stats $*" >> "$FAKE_LOG"' \
@@ -116,6 +121,12 @@ elif [ -n "$CLAUDE_AUTO_DEV_EXPLORE_DIR" ]; then
 elif [ -n "$CLAUDE_AUTO_DEV_RESEARCH_DIR" ]; then
   [ -z "$FAKE_RESEARCH_MEMO" ] || echo "$FAKE_RESEARCH_MEMO" > "$CLAUDE_AUTO_DEV_RESEARCH_DIR/memo.md"
   FAKE_CLAUDE_EXIT="${FAKE_RESEARCH_EXIT:-0}"
+elif [ -n "$CLAUDE_AUTO_DEV_SWEEP_DIR" ]; then
+  i=1
+  while [ "$i" -le "$FAKE_SWEEP_NEW" ]; do printf '%s\n' "$FAKE_SWEEP_TEXT" > "$CLAUDE_AUTO_DEV_SWEEP_DIR/$(printf 'new-%02d.md' "$i")"; i=$((i + 1)); done
+  [ -z "$FAKE_SWEEP_TEXT_2" ] || printf '%s\n' "$FAKE_SWEEP_TEXT_2" > "$CLAUDE_AUTO_DEV_SWEEP_DIR/new-02.md"
+  [ -z "$FAKE_SWEEP_DEVLOG" ] || printf '%s\n' "$FAKE_SWEEP_DEVLOG" > "$CLAUDE_AUTO_DEV_SWEEP_DIR/devlog.md"
+  FAKE_CLAUDE_EXIT="${FAKE_SWEEP_EXIT:-0}"
 elif [ -n "$CLAUDE_AUTO_DEV_REVIEW_DIR" ]; then
   for n in $FAKE_REVIEW_FILES; do printf '%s\n' "$FAKE_REVIEW_TEXT" > "$CLAUDE_AUTO_DEV_REVIEW_DIR/$n.md"; done
   i=1
@@ -4046,5 +4057,450 @@ FAKE_CI_PRS=$(ci_pr "$ci_sha" "$ci_failed_reason") FAKE_RUN_LOG="$ci_run_log" FA
   FAKE_DECISION_TEXT= FAKE_PR_TEXT='直した' run
 assert_eq "直すコミットがなければ、失敗で終わる" "1" "$?"
 assert_eq "直すコミットがなければ、PR にコメントして本人に回す" "yes" "$(pr_comments | grep -qF 'コミットがありません' && echo yes || echo no)"
+
+# ---- Auditor の全体の回 ----
+# .claude/auditor.md があるリポジトリでは、毎日の Auditor の回とは別に、差分を使わずにデフォルトブランチの全体を読む
+# 「全体の回」を、段階に合わせて起動する。改善（improve）は14日おき、保守（maintain）は30日おき。
+# 開発（develop）では、間隔では起動しない
+sweep_last() { echo "$CLAUDE_AUTO_DEV_STATE_DIR/sweep-last/my-app"; }
+# 前の全体の回を、$1 日前に動いたことにする
+set_sweep_last() { mkdir -p "$CLAUDE_AUTO_DEV_STATE_DIR/sweep-last" && echo $(($(date +%s) - $1 * 86400)) > "$(sweep_last)"; }
+sweep_dir() { echo "$CLAUDE_AUTO_DEV_STATE_DIR/sweep/my-app"; }
+sweep_input() { echo "$CLAUDE_AUTO_DEV_STATE_DIR/sweep-input/my-app.md"; }
+swept() { if grep -q '全体の回で起動された' "$FAKE_LOG" 2>/dev/null; then echo yes; else echo no; fi; }
+days_ago() { date -u -r $(($(date +%s) - $1 * 86400)) +%Y-%m-%dT%H:%M:%SZ; }
+# $1 日前にマージされた PR（毎日の Auditor の回は精査済み。全体の回だけが起動の条件に使う）
+merged_days_ago() {
+  jq -cn --arg at "$(days_ago "$1")" '[{number: 30, title: "一覧を直す", mergedAt: $at, labels: [{name: "auto-reviewed"}],
+    mergeCommit: {oid: "aaa111"}, body: "PR本文30", author: {login: "me"}}]'
+}
+# 前の回もこの段階だったことにする（段階が変わった直後の回にしない）
+settled_phase() { set_phase "$1"; mkdir -p "$CLAUDE_AUTO_DEV_STATE_DIR/phase" && echo "$1" > "$CLAUDE_AUTO_DEV_STATE_DIR/phase/my-app"; }
+sweep_logs() { cat "$CLAUDE_AUTO_DEV_STATE_DIR"/logs/my-app-*.log 2>/dev/null; }
+
+setup
+enable_review
+settled_phase improve
+set_sweep_last 14
+FAKE_MERGED_PRS=$(merged_days_ago 1) run
+assert_eq "全体の回は成功で終わる" "0" "$?"
+assert_eq "改善の段階で、前の全体の回から14日たつと、全体の回を起動する" "yes" "$(swept)"
+assert_eq "全体の回は claude を1回起動する（同じ起動で毎日の回は動かさない）" "1" "$(claude_calls)"
+assert_eq "全体の回の既定のモデルは fable" "fable" "$(args_after --model)"
+assert_eq "全体の回の開始を、できごとに残す" "start	Auditor（全体の回）" "$(cut -f3- "$CLAUDE_AUTO_DEV_STATE_DIR/events.tsv" | grep '^start')"
+prompt=$(last_prompt; sed -n '/^claude arg=-p$/,/^claude arg=--/p' "$FAKE_LOG")
+assert_eq "全体の回は、auditor スキルを手順として渡す" "yes" "$(echo "$prompt" | grep -q 'Auditor のスキルの本文です' && echo yes || echo no)"
+assert_eq "全体の回は、リポジトリの決まりを渡す" "yes" "$(echo "$prompt" | grep -q '精査の手順' && echo yes || echo no)"
+setup
+enable_review
+settled_phase improve
+set_sweep_last 13
+FAKE_MERGED_PRS=$(merged_days_ago 1) run
+assert_eq "改善の段階で、前の全体の回から13日では、全体の回を起動しない" "no" "$(swept)"
+assert_eq "全体の回を起動しない回は、ほかの回に進む" "yes" "$(last_prompt | grep -q 'Issue #1 を進める' && echo yes || echo no)"
+setup
+enable_review
+settled_phase improve
+set_sweep_last 2
+FAKE_MERGED_PRS=$(merged_days_ago 1) CLAUDE_AUTO_DEV_SWEEP_INTERVAL=86400 run
+assert_eq "改善の段階の間隔は、環境変数で変えられる" "yes" "$(swept)"
+setup
+enable_review
+settled_phase maintain
+set_sweep_last 30
+FAKE_MERGED_PRS=$(merged_days_ago 1) run
+assert_eq "保守の段階で、前の全体の回から30日たつと、全体の回を起動する" "yes" "$(swept)"
+setup
+enable_review
+settled_phase maintain
+set_sweep_last 29
+FAKE_MERGED_PRS=$(merged_days_ago 1) run
+assert_eq "保守の段階で、前の全体の回から29日では、全体の回を起動しない" "no" "$(swept)"
+setup
+enable_review
+settled_phase maintain
+set_sweep_last 2
+FAKE_MERGED_PRS=$(merged_days_ago 1) CLAUDE_AUTO_DEV_MAINTAIN_SWEEP_INTERVAL=86400 run
+assert_eq "保守の段階の間隔は、環境変数で変えられる" "yes" "$(swept)"
+setup
+enable_review
+set_phase develop
+set_sweep_last 400
+FAKE_MERGED_PRS=$(merged_days_ago 1) run
+assert_eq "開発の段階では、何日たっても全体の回を起動しない" "no" "$(swept)"
+setup
+enable_review
+FAKE_MERGED_PRS=$(merged_days_ago 1) run
+assert_eq "開発の段階では、前の全体の回がなくても起動しない" "no" "$(swept)"
+setup
+settled_phase improve
+FAKE_MERGED_PRS=$(merged_days_ago 1) run
+assert_eq "Auditor の手順（.claude/auditor.md）がないリポジトリでは、全体の回を起動しない" "no" "$(swept)"
+
+# 段階が開発から改善か保守に変わったあとの最初の機会に、間隔によらず1回起動する。案の上限は、ふだんの5件ではなく10件
+sweep_creates() { grep -c '^gh issue create arg=issue$' "$FAKE_LOG"; }
+again() { rm -f "$CLAUDE_AUTO_DEV_STATE_DIR/pace-last/my-app"; : > "$FAKE_LOG"; }
+setup
+enable_review
+set_sweep_last 1
+set_phase improve
+FAKE_MERGED_PRS=$(merged_days_ago 0) FAKE_SWEEP_NEW=12 run
+assert_eq "開発から改善に変わったあとの最初の機会に、間隔によらず全体の回を起動する" "yes" "$(swept)"
+assert_eq "段階が変わったあとの回は、案を10件まで Issue にする" "10" "$(sweep_creates)"
+assert_eq "段階が変わったあとの回は、案の上限が10件だと伝える" "yes" "$(grep -q '10 件まで' "$FAKE_LOG" && echo yes || echo no)"
+again
+FAKE_MERGED_PRS=$(merged_days_ago 0) run
+assert_eq "段階が変わったあとの2回目は、間隔に従う（起動しない）" "no" "$(swept)"
+again
+set_sweep_last 14
+FAKE_MERGED_PRS=$(merged_days_ago 0) FAKE_SWEEP_NEW=12 run
+assert_eq "段階が変わったあとの2回目は、間隔がたてば起動する" "yes" "$(swept)"
+assert_eq "間隔で起動した回は、案を5件まで Issue にする" "5" "$(sweep_creates)"
+assert_eq "間隔で起動した回は、案の上限が5件だと伝える" "yes" "$(grep -q '5 件まで' "$FAKE_LOG" && echo yes || echo no)"
+setup
+enable_review
+set_sweep_last 1
+set_phase maintain
+FAKE_MERGED_PRS=$(merged_days_ago 0) run
+assert_eq "開発から保守に変わったあとの最初の機会にも、全体の回を起動する" "yes" "$(swept)"
+setup
+enable_review
+settled_phase improve
+set_sweep_last 20
+FAKE_MERGED_PRS=$(merged_days_ago 1) run
+again
+set_phase maintain
+FAKE_MERGED_PRS=$(merged_days_ago 0) run
+assert_eq "改善から保守に変わっただけでは、間隔を待たずに起動しない" "no" "$(swept)"
+# 段階が変わった起動が毎日の回になったら、全体の回は次の起動に回す（上限の10件も持ち越す）
+setup
+enable_review
+set_sweep_last 1
+set_phase improve
+FAKE_ALL_ISSUES="$planned" FAKE_MERGED_PRS=$(merged_days_ago 0) run
+assert_eq "毎日の Auditor の回になる起動では、全体の回を起動しない" "noyes" "$(swept)$(last_prompt | grep -q 'Auditor として起動された' && echo yes || echo no)"
+again
+FAKE_MERGED_PRS=$(merged_days_ago 0) FAKE_SWEEP_NEW=12 run
+assert_eq "毎日の回に譲ったあと、次の起動で全体の回を起動する" "yes" "$(swept)"
+assert_eq "毎日の回に譲ったあとも、段階が変わったあとの上限（10件）を使う" "10" "$(sweep_creates)"
+setup
+enable_review
+settled_phase improve
+set_sweep_last 14
+FAKE_MERGED_PRS=$(merged_days_ago 1) FAKE_SWEEP_NEW=4 CLAUDE_AUTO_DEV_SWEEP_MAX=2 run
+assert_eq "ふだんの案の上限は、環境変数で変えられる" "2" "$(sweep_creates)"
+setup
+enable_review
+set_sweep_last 1
+set_phase improve
+FAKE_MERGED_PRS=$(merged_days_ago 0) FAKE_SWEEP_NEW=4 CLAUDE_AUTO_DEV_SWEEP_FIRST_MAX=3 run
+assert_eq "段階が変わったあとの案の上限は、環境変数で変えられる" "3" "$(sweep_creates)"
+
+# 手で1回動かす入口（CLAUDE_AUTO_DEV_SWEEP_ONCE=1）。段階・間隔・休む条件によらず起動する。
+# 開発が長く続くリポジトリで、区切りに本人が動かすため
+sweep_issue() { jq -cn --argjson n "$1" --arg state "${2:-OPEN}" '{number: $n, title: "全体の回の Issue \($n)", state: $state, labels: ([{name: "auto-sweep"}] + ($ARGS.positional | map({name: .}))), body: "", author: {login: "me"}}' --args "${@:3}"; }
+three_open="[$(sweep_issue 41),$(sweep_issue 42),$(sweep_issue 43 OPEN needs-decision)]"
+setup
+enable_review
+set_sweep_last 1
+out=$(CLAUDE_AUTO_DEV_SWEEP_ONCE=1 FAKE_ALL_ISSUES="$three_open" FAKE_SWEEP_NEW=12 "$bin/claude-auto-dev" "$repo" 2>&1)
+assert_eq "手で動かすと、開発の段階でも、間隔の前でも、休む条件に当たっていても起動する" "yes" "$(swept)"
+assert_eq "手で動かした回は、案を10件まで Issue にする" "10" "$(sweep_creates)"
+setup
+enable_review
+usage 0.1 0.5
+mkdir -p "$CLAUDE_AUTO_DEV_STATE_DIR/pace-last" && date +%s > "$CLAUDE_AUTO_DEV_STATE_DIR/pace-last/my-app"
+CLAUDE_AUTO_DEV_SWEEP_ONCE=1 run
+assert_eq "手で動かした回は、起動の間隔（前の回から1時間）を待たない" "yes" "$(swept)"
+setup
+enable_review
+CLAUDE_AUTO_DEV_SWEEP_ONCE=1 FAKE_ALL_ISSUES="$planned" run
+assert_eq "手で動かした回は、毎日の Auditor の回より先に動く" "yes1" "$(swept)$(claude_calls)"
+setup
+out=$(CLAUDE_AUTO_DEV_SWEEP_ONCE=1 "$bin/claude-auto-dev" "$repo" 2>&1)
+assert_eq "手で動かしても、Auditor の手順がなければ失敗で終わる" "1" "$?"
+assert_eq "Auditor の手順がないとき、ほかの回に進まず、理由を端末に出す" "0yes" "$(claude_calls)$(echo "$out" | grep -q 'auditor.md' && echo yes || echo no)"
+setup
+enable_review
+usage 0.1 0.5
+CLAUDE_AUTO_DEV_NOW="$sat" CLAUDE_AUTO_DEV_BOOST_RUNS=3 CLAUDE_AUTO_DEV_SWEEP_ONCE=1 run
+assert_eq "手で動かした回は、速める段階でも続けて動かさない" "1" "$(claude_calls)"
+setup
+enable_review
+set_phase stop
+out=$(CLAUDE_AUTO_DEV_SWEEP_ONCE=1 "$bin/claude-auto-dev" "$repo" 2>&1)
+assert_eq "停止の段階では、手で動かしても起動せず、理由を端末に出す" "0yes" "$(claude_calls)$(echo "$out" | grep -q '停止' && echo yes || echo no)"
+
+# 休む条件（手で動かすときは見ない）: 前の全体の回からマージされた PR がない、全体の回が作った Issue が3件以上開いている。
+# 休んだ回は、前の回の時刻を進めず、次の機会に動かす
+setup
+enable_review
+settled_phase improve
+set_sweep_last 14
+before=$(cat "$(sweep_last)")
+run
+assert_eq "前の全体の回からマージされた PR がなければ休む" "no" "$(swept)"
+assert_eq "休んだ理由をログに残す" "1" "$(sweep_logs | grep -c '全体の回を休みます.*マージされた PR がない')"
+assert_eq "休んだ回は、前の回の時刻を進めない" "$before" "$(cat "$(sweep_last)")"
+again
+run
+assert_eq "同じ理由で休み続けるあいだは、ログに何度も残さない" "1" "$(sweep_logs | grep -c '全体の回を休みます')"
+again
+FAKE_MERGED_PRS=$(merged_days_ago 1) run
+assert_eq "休んだあと、PR がマージされたら、次の機会に起動する" "yes" "$(swept)"
+setup
+enable_review
+settled_phase improve
+set_sweep_last 14
+FAKE_MERGED_PRS=$(merged_days_ago 20) run
+assert_eq "前の全体の回より前にマージされた PR は数えない" "no" "$(swept)"
+setup
+enable_review
+settled_phase improve
+FAKE_MERGED_PRS=$(merged_days_ago 29) run
+assert_eq "最初の全体の回は、直近30日にマージされた PR があれば起動する" "yes" "$(swept)"
+setup
+enable_review
+settled_phase improve
+FAKE_MERGED_PRS=$(merged_days_ago 31) run
+assert_eq "最初の全体の回は、30日より前の PR しかなければ休む" "no" "$(swept)"
+setup
+enable_review
+settled_phase improve
+set_sweep_last 14
+FAKE_ALL_ISSUES="$three_open" FAKE_MERGED_PRS=$(merged_days_ago 1) run
+assert_eq "全体の回が作った Issue が3件以上開いていれば休む（needs-decision も数える）" "no" "$(swept)"
+assert_eq "開いた Issue が多くて休んだ理由をログに残す" "1" "$(sweep_logs | grep -c '全体の回を休みます.*3 件')"
+setup
+enable_review
+settled_phase improve
+set_sweep_last 14
+FAKE_ALL_ISSUES="[$(sweep_issue 41),$(sweep_issue 42),$(sweep_issue 43 CLOSED)]" FAKE_MERGED_PRS=$(merged_days_ago 1) run
+assert_eq "全体の回が作った Issue が開いて2件なら起動する（閉じたものは数えない）" "yes" "$(swept)"
+
+# Fable で動かすときは、Fable の回を休む条件（Eco、Fable の枠、5時間の枠）に従う。休んだ回は、次の機会に動かす
+setup
+enable_review
+settled_phase improve
+set_sweep_last 14
+usage 0.1 0.9
+FAKE_MERGED_PRS=$(merged_days_ago 1) run
+assert_eq "Eco のあいだは、全体の回を休む" "no" "$(swept)"
+assert_eq "Fable の条件で休んだ理由をログに残す" "1" "$(sweep_logs | grep -c '全体の回を休みます.*Fable')"
+again
+usage 0.1 0.5
+FAKE_MERGED_PRS=$(merged_days_ago 1) run
+assert_eq "Eco で休んだあと、次の機会に起動する" "yes" "$(swept)"
+setup
+enable_review
+settled_phase improve
+set_sweep_last 14
+usage 0.1 0.5
+api_usage 100
+FAKE_MERGED_PRS=$(merged_days_ago 1) run
+assert_eq "Fable の枠が 100% なら、全体の回を休む" "no" "$(swept)"
+again
+api_usage 60
+FAKE_MERGED_PRS=$(merged_days_ago 1) run
+assert_eq "Fable の枠で休んだあと、次の機会に起動する" "yes" "$(swept)"
+setup
+enable_review
+settled_phase improve
+set_sweep_last 14
+usage 0.1 0.9
+FAKE_MERGED_PRS=$(merged_days_ago 1) CLAUDE_AUTO_DEV_SWEEP_MODEL=opus run
+assert_eq "モデルが opus なら、Eco でも休まない" "yesopus" "$(swept)$(args_after --model)"
+setup
+enable_review
+settled_phase improve
+set_sweep_last 14
+usage 0.1 0.5
+api_usage 100
+FAKE_MERGED_PRS=$(merged_days_ago 1) CLAUDE_AUTO_DEV_SWEEP_MODEL=opus run
+assert_eq "モデルが opus なら、Fable の枠が 100% でも休まない" "yes" "$(swept)"
+setup
+enable_review
+usage 0.1 0.9
+out=$(CLAUDE_AUTO_DEV_SWEEP_ONCE=1 "$bin/claude-auto-dev" "$repo" 2>&1)
+assert_eq "手で動かしても、Fable の回を休む条件には従い、理由を端末に出す" "noyes" "$(swept)$(echo "$out" | grep -q 'Fable' && echo yes || echo no)"
+
+# 渡すもの: 開いている Issue（タイトルとラベル）、直近14日に閉じた Issue のタイトル、前の全体の回からマージされた PR、
+# 変わったファイル（変更の回数の多い順）、前の回までに深く読んだ場所の記録。1つのファイルにして、場所をプロンプトで伝える
+sweep_ready() { enable_review; settled_phase improve; set_sweep_last 14; }
+sweep_prompt() { sed -n '/^claude arg=-p$/,/^claude arg=--/p' "$FAKE_LOG"; }
+setup
+sweep_ready
+fake_planner_skill
+(cd "$tmp/seed" && echo a > a.go && echo b > b.go && git add . && git commit -qm files && echo a2 >> a.go && git commit -qam again && git push -q origin main)
+sweep_issues=$(jq -cn --arg recent "$(days_ago 3)" --arg old "$(days_ago 20)" '[
+  {number: 50, title: "開いている Issue", state: "OPEN", labels: [{name: "auto-ready"}, {name: "p2"}], body: "本文50", author: {login: "me"}},
+  {number: 51, title: "最近閉じた Issue", state: "CLOSED", closedAt: $recent, labels: [], body: "本文51", author: {login: "me"}},
+  {number: 52, title: "前に閉じた Issue", state: "CLOSED", closedAt: $old, labels: [], body: "本文52", author: {login: "me"}}]')
+sweep_merged=$(jq -cn --arg recent "$(days_ago 1)" --arg old "$(days_ago 20)" '[
+  {number: 30, title: "一覧を直す", mergedAt: $recent, labels: [{name: "auto-reviewed"}], mergeCommit: {oid: "aaa111"}, body: "PR本文30", author: {login: "me"}},
+  {number: 29, title: "前の回より前の PR", mergedAt: $old, labels: [{name: "auto-reviewed"}], mergeCommit: {oid: "bbb222"}, body: "", author: {login: "me"}}]')
+FAKE_ALL_ISSUES="$sweep_issues" FAKE_MERGED_PRS="$sweep_merged" run
+input=$(cat "$(sweep_input)" 2>/dev/null)
+label="全体の回の入力"
+assert_eq "${label}に、開いている Issue のタイトルとラベルを入れる" "yes" "$(echo "$input" | grep -qxF -- '- #50 開いている Issue（ラベル: auto-ready, p2）' && echo yes || echo no)"
+assert_eq "${label}に、直近14日に閉じた Issue のタイトルを入れる" "yes" "$(echo "$input" | grep -qxF -- '- #51 最近閉じた Issue' && echo yes || echo no)"
+assert_eq "${label}に、14日より前に閉じた Issue は入れない" "no" "$(echo "$input" | grep -q '#52' && echo yes || echo no)"
+assert_eq "${label}に、Issue の本文は入れない" "no" "$(echo "$input" | grep -q '本文5' && echo yes || echo no)"
+assert_eq "${label}に、前の全体の回からマージされた PR の番号とタイトルを入れる" "yes" "$(echo "$input" | grep -qxF -- '- #30 一覧を直す' && echo yes || echo no)"
+assert_eq "${label}に、前の全体の回より前にマージされた PR は入れない" "no" "$(echo "$input" | grep -q '#29' && echo yes || echo no)"
+assert_eq "${label}に、PR の本文は入れない" "no" "$(echo "$input" | grep -q 'PR本文30' && echo yes || echo no)"
+assert_eq "${label}に、変わったファイルを変更の回数の多い順に入れる" "- a.go（2 回）/- b.go（1 回）/" "$(echo "$input" | grep -E '^- [ab]\.go' | tr '\n' '/')"
+assert_eq "${label}に、深く読んだ場所の記録がまだないと書く" "yes" "$(echo "$input" | grep -A3 '^# 前の回までに深く読んだ場所' | grep -q '記録はまだない' && echo yes || echo no)"
+prompt=$(sweep_prompt)
+assert_eq "全体の回だと、プロンプトで伝える" "yes" "$(echo "$prompt" | grep -q '全体の回' && echo yes || echo no)"
+assert_eq "全体の回では、毎日の回の手順を行わないと伝える" "yes" "$(echo "$prompt" | grep -q '毎日の回の手順.*行わない' && echo yes || echo no)"
+assert_eq "入力と結果の置き場所をプロンプトで伝える" "yes" "$(echo "$prompt" | grep -qF "$(sweep_input)" && echo "$prompt" | grep -qF "$(sweep_dir)" && echo yes || echo no)"
+assert_eq "案のファイルの形（kind: と confidence:）をプロンプトで伝える" "yes" "$(echo "$prompt" | grep -q 'kind: 1 境目の食い違い' && echo "$prompt" | grep -q 'confidence: high' && echo yes || echo no)"
+assert_eq "auto-sweep と優先のラベルは起動スクリプトが付けると伝える" "yes" "$(echo "$prompt" | grep -q 'auto-sweep' && echo yes || echo no)"
+assert_eq "Issue の書き方の決まりとして、planner スキルを参考に入れる" "yes" "$(echo "$prompt" | grep -q '<reference name="planner">' && echo yes || echo no)"
+allowed=$(args_after --allowedTools)
+assert_eq "全体の回は結果のファイルを書ける" "yes" "$(has_line "$allowed" "Edit(/$(sweep_dir)/**)")"
+assert_eq "全体の回は worktree を編集できない" "no" "$(has_line "$allowed" "Edit(/$CLAUDE_AUTO_DEV_STATE_DIR/worktrees/my-app/**)")"
+assert_eq "全体の回はコミットできない" "no" "$(has_line "$allowed" 'Bash(git commit:*)')"
+assert_eq "全体の回も gh を禁止する" "yes" "$(has_line "$(args_after --disallowedTools)" 'Bash(gh:*)')"
+assert_eq "全体の回は Todoist に登録できる（needs-decision の案のため）" "yes" "$(has_line "$allowed" 'mcp__claude_ai_Todoist__add-tasks')"
+assert_eq "全体の回は Todoist のタスクを完了にできない（判断待ちの片付けは毎日の回の仕事）" "no" "$(has_line "$allowed" mcp__claude_ai_Todoist__complete-tasks)"
+assert_eq "全体の回は入力と結果の置き場所を読める" "yesyes" "$(has_line "$(args_after --add-dir)" "$CLAUDE_AUTO_DEV_STATE_DIR/sweep-input")$(has_line "$(args_after --add-dir)" "$(sweep_dir)")"
+assert_eq "開発ログを、結果の置き場所にもファイルで書かせる（Notion の置き場がないとき）" "yes" "$(echo "$prompt" | grep -qF "$(sweep_dir)/devlog.md" && echo yes || echo no)"
+assert_eq "回のあと、結果の置き場所を消す" "no" "$([ -d "$(sweep_dir)" ] && echo yes || echo no)"
+setup
+enable_review
+settled_phase improve
+FAKE_MERGED_PRS=$(merged_days_ago 29) run
+assert_eq "最初の全体の回は、直近30日の分を渡すと書く" "yes" "$(grep -q '直近30日' "$(sweep_input)" && echo yes || echo no)"
+
+# 結果の反映: 案（new-NN.md）を Issue にする。全体の回が作ったとわかる auto-sweep を付け、auto-finding は付けない。
+# 優先の p2 は、kind: の番号が 1〜3（境目の食い違い・不具合・設計との離れ）の案にだけ付ける
+sweep_text() { printf '🤖 [fix] 直す\nlabels: %s\nkind: %s\nconfidence: %s\n## 背景\n本文です' "${3:-auto-ready}" "$1" "${2:-high}"; }
+setup
+sweep_ready
+FAKE_MERGED_PRS=$(merged_days_ago 1) FAKE_SWEEP_NEW=1 run
+assert_eq "全体の回の案を Issue にする" "yes" "$(has_line "$(issue_creates)" '🤖 [fix] 列の名前をそろえる')"
+assert_eq "境目の食い違いの案には、auto-sweep と p2 と auto-ready を付ける" "auto-sweep p2 auto-ready " "$(create_labels 1)"
+assert_eq "全体の回の Issue に auto-finding は付けない" "no" "$(has_line "$(issue_creates)" auto-finding)"
+assert_eq "kind: と confidence: を、本文の末尾に1行で残す" "yes" "$(create_bodies | grep -qxF 'kind: 1 境目の食い違い、confidence: high' && echo yes || echo no)"
+assert_eq "kind: と confidence: の行は、本文の頭には残さない" "## 背景" "$(create_bodies | head -n 1)"
+assert_eq "本文の末尾に、全体の回が作ったと書く" "yes" "$(create_bodies | grep -qxF '🤖 自動開発ワークフロー（Auditor の全体の回）が作成' && echo yes || echo no)"
+assert_eq "案を Issue にしたことを、できごとに残す" "1" "$(events | grep -c '^my-app	issue	')"
+for k in "2 不具合" "3 設計との離れ"; do
+  setup
+  sweep_ready
+  FAKE_MERGED_PRS=$(merged_days_ago 1) FAKE_SWEEP_NEW=1 FAKE_SWEEP_TEXT=$(sweep_text "$k") run
+  assert_eq "kind: ${k} の案には p2 を付ける" "auto-sweep p2 auto-ready " "$(create_labels 1)"
+done
+for k in "4 重複" "5 使われていないもの" "6 テストの薄い所"; do
+  setup
+  sweep_ready
+  FAKE_MERGED_PRS=$(merged_days_ago 1) FAKE_SWEEP_NEW=1 FAKE_SWEEP_TEXT=$(sweep_text "$k" medium "auto-ready, p2") run
+  assert_eq "kind: ${k} の案には、p2 と書いてあっても付けない" "auto-sweep auto-ready " "$(create_labels 1)"
+  assert_eq "kind: ${k} の案の confidence: も本文の末尾に残す" "yes" "$(create_bodies | grep -qxF "kind: ${k}、confidence: medium" && echo yes || echo no)"
+done
+setup
+sweep_ready
+FAKE_MERGED_PRS=$(merged_days_ago 1) FAKE_SWEEP_NEW=1 FAKE_SWEEP_TEXT=$(sweep_text "1 境目の食い違い" high needs-decision) run
+assert_eq "needs-decision の案にも auto-sweep を付け、auto-ready は付けない" "auto-sweep needs-decision p2 " "$(create_labels 1)"
+setup
+sweep_ready
+FAKE_MERGED_PRS=$(merged_days_ago 1) FAKE_SWEEP_NEW=1 \
+  FAKE_LABELS='[{"name":"auto-ready"},{"name":"needs-decision"},{"name":"protected"},{"name":"auto-decided"},{"name":"p2"},{"name":"auto-blocked"}]' run
+assert_eq "auto-sweep のラベルがなければ作る" "auto-sweep " "$(label_creates)"
+
+# 3行目（kind:）か4行目（confidence:）の形が違う案は Issue にせず、ログに残して次の案に進む
+for bad in $'🤖 [fix] 形が違う\nlabels: auto-ready\n## 背景\n本文' \
+  $'🤖 [fix] 形が違う\nlabels: auto-ready\nkind: 7 その他\nconfidence: high\n本文' \
+  $'🤖 [fix] 形が違う\nlabels: auto-ready\nkind: 境目の食い違い\nconfidence: high\n本文' \
+  $'🤖 [fix] 形が違う\nlabels: auto-ready\nkind: 1 境目の食い違い\nconfidence: low\n本文' \
+  $'🤖 [fix] 形が違う\nlabels: auto-ready\nkind: 1 境目の食い違い\n## 背景\n本文'; do
+  setup
+  sweep_ready
+  FAKE_MERGED_PRS=$(merged_days_ago 1) FAKE_SWEEP_NEW=1 FAKE_SWEEP_TEXT="$bad" FAKE_SWEEP_TEXT_2=$(sweep_text "2 不具合") run
+  label="形が違う案（$(echo "$bad" | sed -n 3p)／$(echo "$bad" | sed -n 4p)）"
+  assert_eq "${label}は Issue にしない" "no" "$(has_line "$(issue_creates)" '🤖 [fix] 形が違う')"
+  assert_eq "${label}のあと、次の案に進む" "yes" "$(has_line "$(issue_creates)" '🤖 [fix] 直す')"
+  assert_eq "${label}をログに残す" "yes" "$(sweep_logs | grep -q '形が違うので Issue にしません: new-01.md' && echo yes || echo no)"
+done
+assert_eq "Issue にできなかった案があれば知らせる" "yes" "$(grep '^osascript' "$FAKE_LOG" | grep 'my-app の Auditor の全体の回"' | grep -q 'Issue にできなかった案が 1 件' && echo yes || echo no)"
+assert_eq "Issue にできなかった案は、消さずに残す" "1" "$(find "$CLAUDE_AUTO_DEV_STATE_DIR/sweep-failed" -name 'new-01.md' 2>/dev/null | wc -l | tr -d ' ')"
+
+# 記録: 開発ログの「## 深く読んだ場所」の下の「- パス」の行を、日付つきで残し、次の全体の回に渡す
+sweep_read() { echo "$CLAUDE_AUTO_DEV_STATE_DIR/sweep-read/my-app.tsv"; }
+sweep_devlog=$'要約: 全体の回: 案 1 件\n種類: 調査\nリンク:\n反映待ち: いいえ\n\n## 深く読んだ場所\n\n- bin/claude-auto-dev\n- `tests/`\n\n## 読まなかった場所\n\n- docs/\n\n## 案の一覧\n\n- new-01.md'
+today=$(date -r "$wed" +%Y-%m-%d)
+setup
+sweep_ready
+FAKE_MERGED_PRS=$(merged_days_ago 1) FAKE_SWEEP_DEVLOG="$sweep_devlog" run
+assert_eq "深く読んだ場所を、日付つきで記録に足す" "$today	bin/claude-auto-dev/$today	tests/" "$(paste -sd/ "$(sweep_read)" 2>/dev/null)"
+again
+set_sweep_last 14
+FAKE_MERGED_PRS=$(merged_days_ago 1) run
+assert_eq "次の全体の回の入力に、深く読んだ場所と日付を入れる" "- bin/claude-auto-dev（${today}）/- tests/（${today}）/" "$(grep -A5 '^# 前の回までに深く読んだ場所' "$(sweep_input)" | grep '^- ' | tr '\n' '/')"
+assert_eq "開発ログがなくても、全体の回は成功で終わり、記録はそのまま" "2" "$(wc -l < "$(sweep_read)" | tr -d ' ')"
+setup
+sweep_ready
+mkdir -p "$(dirname "$(sweep_read)")"
+printf '%s\t%s\n' 2026-10-01 docs/ 2026-09-01 bin/ 2026-11-01 docs/ 2026-10-15 tests/ > "$(sweep_read)"
+FAKE_MERGED_PRS=$(merged_days_ago 1) run
+assert_eq "同じ場所は最後に読んだ日付だけを、古い順に渡す" "- bin/（2026-09-01）/- tests/（2026-10-15）/- docs/（2026-11-01）/" "$(grep -A6 '^# 前の回までに深く読んだ場所' "$(sweep_input)" | grep '^- ' | tr '\n' '/')"
+setup
+sweep_ready
+FAKE_MERGED_PRS=$(merged_days_ago 1) FAKE_SWEEP_NEW=1 FAKE_SWEEP_DEVLOG=$'要約: 全体の回\n種類: 調査\n\n## 読まなかった場所\n\n- docs/' run
+assert_eq "見出しがなければ、記録を足さずに進める" "no1" "$([ -s "$(sweep_read)" ] && echo yes || echo no)$(sweep_creates)"
+setup
+sweep_ready
+FAKE_MERGED_PRS=$(merged_days_ago 1) FAKE_SWEEP_NEW=1 FAKE_SWEEP_DEVLOG=$'## 深く読んだ場所\n\nなし\n\n## 読まなかった場所\n\n- docs/' run
+assert_eq "見出しの下に行がなければ、記録を足さずに進める" "no1" "$([ -s "$(sweep_read)" ] && echo yes || echo no)$(sweep_creates)"
+
+# Notion をスクリプトで扱う設定では、開発ログは置き場のファイルで受け取り、回のあとに開発ログ DB に足す（毎日の回と同じ）
+setup
+sweep_ready
+enable_notion
+FAKE_MERGED_PRS=$(merged_days_ago 1) FAKE_DEVLOG_TEXT="$sweep_devlog" run
+label="Notion をスクリプトで扱う全体の回"
+allowed=$(args_after --allowedTools)
+assert_eq "${label}、Notion の MCP を許さない" "no" "$(has_line "$allowed" mcp__claude_ai_Notion__notion-create-pages)"
+assert_eq "${label}、開発ログのファイルを書ける" "yes" "$(has_line "$allowed" "Edit(/$(notion_dir)/devlog/**)")"
+assert_eq "${label}、開発ログは置き場に書かせる（結果の置き場所には書かせない）" "yesno" "$(grep -qF "$(notion_dir)/devlog/" "$FAKE_LOG" && echo yes || echo no)$(grep -qF "$(sweep_dir)/devlog.md" "$FAKE_LOG" && echo yes || echo no)"
+assert_eq "${label}、開発ログを開発ログ DB に足す" "全体の回: 案 1 件" "$(jq -r '.properties["要約"].title[0].text.content' "$FAKE_NOTION_POSTS" 2>/dev/null)"
+assert_eq "${label}、置き場の開発ログから深く読んだ場所を記録に足す" "$today	bin/claude-auto-dev/$today	tests/" "$(paste -sd/ "$(sweep_read)" 2>/dev/null)"
+
+# 失敗した回は何も反映せずに知らせる。上限で止まった回は、前の回の時刻と段階の印を戻し、解除のあとにやり直す
+setup
+sweep_ready
+FAKE_MERGED_PRS=$(merged_days_ago 1) FAKE_SWEEP_NEW=1 FAKE_SWEEP_EXIT=3 FAKE_SWEEP_DEVLOG="$sweep_devlog" run
+assert_eq "全体の回が失敗したら、その終了コードで終わる" "3" "$?"
+assert_eq "全体の回が失敗したら、Issue を作らず、記録も足さない" "0no" "$(sweep_creates)$([ -s "$(sweep_read)" ] && echo yes || echo no)"
+assert_eq "全体の回が失敗したら、全体の回の失敗として知らせる" "yes" "$(grep '^osascript' "$FAKE_LOG" | grep -q 'my-app の Auditor の全体の回が失敗' && echo yes || echo no)"
+again
+FAKE_MERGED_PRS=$(merged_days_ago 0) run
+assert_eq "失敗した回のあとは、次の間隔までくり返さない" "no" "$(swept)"
+setup
+sweep_ready
+CLAUDE_AUTO_DEV_TIMEOUT=1 FAKE_CLAUDE_SLEEP=5 FAKE_MERGED_PRS=$(merged_days_ago 1) FAKE_SWEEP_NEW=1 run
+assert_eq "時間の上限を超えたら、Issue を作らずに知らせる" "0yes" "$(sweep_creates)$(grep '^osascript' "$FAKE_LOG" | grep '全体の回が失敗' | grep -q '時間の上限' && echo yes || echo no)"
+setup
+enable_review
+set_sweep_last 3
+before=$(cat "$(sweep_last)")
+set_phase improve
+FAKE_MERGED_PRS=$(merged_days_ago 1) FAKE_SWEEP_NEW=12 FAKE_USAGE_LIMIT=$(($(date +%s) + 3600)) run
+assert_eq "全体の回が上限で止まっても失敗で終わらない" "0" "$?"
+assert_eq "全体の回が上限で止まったら Issue を作らない" "0" "$(sweep_creates)"
+assert_eq "全体の回が上限で止まったら、前の回の時刻を戻す" "$before" "$(cat "$(sweep_last)" 2>/dev/null)"
+assert_eq "全体の回が上限で止まったら、中断として知らせる" "yes" "$(grep '^osascript' "$FAKE_LOG" | grep 'my-app の Auditor の全体の回が上限で中断' | grep -q 'のあとにやり直します' && echo yes || echo no)"
+echo $(($(date +%s) - 1)) > "$CLAUDE_AUTO_DEV_STATE_DIR/usage-limit"
+again
+FAKE_MERGED_PRS=$(merged_days_ago 1) FAKE_SWEEP_NEW=12 run
+assert_eq "上限の解除のあと、間隔を待たずにやり直す" "yes" "$(swept)"
+assert_eq "やり直しの回も、段階が変わったあとの上限（10件）を使う" "10" "$(sweep_creates)"
+setup
+sweep_ready
+rm "$(sweep_last)"
+FAKE_MERGED_PRS=$(merged_days_ago 1) FAKE_USAGE_LIMIT=$(($(date +%s) + 3600)) run
+assert_eq "最初の全体の回が上限で止まったら、前の回の時刻を残さない" "no" "$([ -e "$(sweep_last)" ] && echo yes || echo no)"
 
 [ "$failures" -eq 0 ] || exit 1

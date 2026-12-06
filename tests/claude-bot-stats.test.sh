@@ -85,6 +85,15 @@ assert_eq "企画の回は Planner として、作った Issue を数える" '{"
 assert_eq "精査の回は Auditor として数える" '1' "$(q '.bots["my-app"].Auditor.runs')"
 assert_eq "探索の段は Researcher として、段ごとに1回と数える" '2' "$(q '.bots["my-app"].Researcher.runs')"
 
+# Auditor の全体の回（着手は「Auditor（全体の回）」）は、毎日の Auditor の回と混ぜずに、Sweep として数える
+setup
+event 3000 my-app start "Auditor"
+event 2900 my-app issue "#40 🤖 毎日の回が見つけた問題"
+event 2000 my-app start "Auditor（全体の回）"
+event 1900 my-app issue "#41 🤖 全体の回が見つけた問題その1"
+event 1800 my-app issue "#42 🤖 全体の回が見つけた問題その2"
+assert_eq "全体の回は Sweep として、作った Issue を数える" '{"runs":1,"issue":2}' "$(q '.bots["my-app"].Sweep | {runs, issue}')"
+assert_eq "全体の回と作った Issue を、毎日の Auditor の数に混ぜない" '{"runs":1,"issue":1}' "$(q '.bots["my-app"].Auditor | {runs, issue}')"
 # 役割の名前で書いたできごと（#102 から）と、前の文言のできごとが混ざっていても、役割ごとに数える
 setup
 event 5000 my-app start "#11 に着手"
@@ -361,6 +370,16 @@ usage_rec 3000 my-app 50 64
 assert_eq "役割の名前で書いた着手からも、使った分の役割を決める" \
   '{"Auditor":{"runs":1,"used":1,"per_run":1},"Engineer":{"runs":1,"used":2,"per_run":2},"Evaluator":{"runs":1,"used":1,"per_run":1},"Planner":{"runs":1,"used":1,"per_run":1},"Researcher":{"runs":1,"used":2,"per_run":2}}' \
   "$(q '.usage.seven_day.roles')"
+
+setup
+usage_rec 5000 my-app 40 60
+event 4800 my-app start "Auditor"
+stream my-app-20261122-104000 4500 "0.41:0.60" "0.42:0.61"
+event 4400 my-app start "Auditor（全体の回）"
+stream my-app-20261122-104500 4000 "0.42:0.61" "0.45:0.64"
+usage_rec 3000 my-app 50 64
+assert_eq "使った分も、全体の回は Sweep として分ける" \
+  '{"Auditor":{"runs":1,"used":1,"per_run":1},"Sweep":{"runs":1,"used":3,"per_run":3}}' "$(q '.usage.seven_day.roles')"
 
 setup
 usage_rec 5000 my-app 40 60

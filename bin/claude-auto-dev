@@ -15,6 +15,10 @@
 # マージされた PR を別の claude が確かめる。auditor スキルの本文を共通の手順、.claude/auditor.md を
 # リポジトリに固有の決まりとして渡し（Engineer と同じ形）、Issue と PR が従う決まりとして planner スキルと engineer スキルの本文も
 # 参考に入れる（参考のスキルがなければ入れないだけ）。auditor スキルがなければ、Claude を起動せずに Auditor の失敗として知らせる。
+# .claude/auditor.md があるリポジトリでは、毎日の Auditor の回とは別に、差分を使わずにデフォルトブランチの全体を読む
+# 「全体の回」も起動する（auditor スキルの「全体の回」）。改善の段階は14日おき、保守は30日おきで、開発では間隔では起動しない。
+# 開発から改善か保守に変えたあとの最初の機会に1回起動する。手で1回動かすときは CLAUDE_AUTO_DEV_SWEEP_ONCE=1 を付けて呼ぶ。
+# 案は auto-sweep ラベル付きの Issue にする。
 # .claude/researcher-ideas.md と .claude/researcher-judge.md があれば、決まった間隔で Researcher の回を起動する。
 # Researcher の回は claude を2回起動し、1回目が新しい案を出し、2回目が審査して選ぶ。採用された案は、次の Planner の回に渡す。
 # 調査の段の決まり（.claude/researcher-research.md）もあれば、その前に、Web を読んで調査メモを書く調査の段を起動する。
@@ -36,6 +40,7 @@
 # 使用量に合わせた速さの段階（下の「ペース配分」の Eco・Normal・Boost）は、これとは別に起動のたびに決める。
 # 速める Boost は develop だけで、improve と maintain は Eco か Normal で動く
 # 使い方: claude-auto-dev <リポジトリのパス>
+#         CLAUDE_AUTO_DEV_SWEEP_ONCE=1 claude-auto-dev <リポジトリのパス>（Auditor の全体の回を手で1回動かす）
 # 設定ファイル: $CLAUDE_AUTO_DEV_CONFIG_DIR/<リポジトリ名>.md（既定 ~/.config/claude-auto-dev）
 
 repo="$1"
@@ -58,6 +63,10 @@ fi
 # 2回目からの回は、5時間の枠が残り少なければ自分で見送る（下の「続ける回」）
 launched_file="$state_dir/launched/$name"
 pace_file="$state_dir/pace/$name"
+# Auditor の全体の回を手で1回動かす入口（下の「全体の回にするか決める」）。本人が端末から動かすので、続けて動かさず、
+# 起動しなかったときは理由を端末にも出す
+sweep_once="${CLAUDE_AUTO_DEV_SWEEP_ONCE:-}"
+sweep_note() { [ -z "$sweep_once" ] || echo "全体の回を起動しません: $1" >&2; }
 if [ -z "${CLAUDE_AUTO_DEV_CHAINED:-}" ]; then
   chain_until=$(($(date +%s) + ${CLAUDE_AUTO_DEV_BOOST_WINDOW:-2700}))
   chain=0
@@ -66,7 +75,7 @@ if [ -z "${CLAUDE_AUTO_DEV_CHAINED:-}" ]; then
     CLAUDE_AUTO_DEV_CHAINED=1 CLAUDE_AUTO_DEV_CHAIN_INDEX="$chain" "$0" "$@"
     chain_status=$?
     chain=$((chain + 1))
-    { [ "$chain_status" -eq 0 ] && [ "$chain" -lt "${CLAUDE_AUTO_DEV_BOOST_RUNS:-6}" ] &&
+    { [ "$chain_status" -eq 0 ] && [ -z "$sweep_once" ] && [ "$chain" -lt "${CLAUDE_AUTO_DEV_BOOST_RUNS:-6}" ] &&
       [ "$(date +%s)" -lt "$chain_until" ] && [ "$(cat "$pace_file" 2>/dev/null)" = boost ] &&
       [ "$(cat "$launched_file" 2>/dev/null)" != "$launched_before" ] &&
       [ "$(cat "$state_dir/phase/$name" 2>/dev/null || echo develop)" = develop ] &&
@@ -87,6 +96,7 @@ lock="$state_dir/locks/$name"
 mkdir -p "$state_dir/locks"
 if ! mkdir "$lock" 2>/dev/null; then
   if kill -0 "$(cat "$lock/pid" 2>/dev/null)" 2>/dev/null; then
+    sweep_note "ほかの回が動いている"
     exit 0
   fi
   rm -rf "$lock"
@@ -157,8 +167,14 @@ phase=$(phase_of "$name")
 # 段階が前の回から変わったら、できごとに残す。前の回の段階がなければ develop とみなす（.phase のないリポジトリでは残さない）。
 # 知らない値は残さない（下で、通知して起動せずに終わる）
 phase_state="$state_dir/phase/$name"
+sweep_pending_file="$state_dir/sweep-pending/$name"
 if phase_label "$phase" > /dev/null; then
-  [ "$phase" = "$(cat "$phase_state" 2>/dev/null || echo develop)" ] || event phase "$(phase_label "$phase")（${phase}）"
+  phase_before=$(cat "$phase_state" 2>/dev/null || echo develop)
+  [ "$phase" = "$phase_before" ] || event phase "$(phase_label "$phase")（${phase}）"
+  # 開発から改善か保守に変わったら、Auditor の全体の回を間隔によらず1回動かす印を残す。印は、全体の回を起動したときに消す
+  case "$phase_before/$phase" in
+    develop/improve | develop/maintain) mkdir -p "$state_dir/sweep-pending" && : > "$sweep_pending_file" ;;
+  esac
   mkdir -p "$state_dir/phase"
   echo "$phase" > "$phase_state"
 fi
@@ -200,7 +216,7 @@ done
 all_issues=
 fetch_all_issues() {
   [ -z "$all_issues" ] || return 0
-  all_issues=$(gh issue list --state all --limit "$issue_limit" --json number,title,state,stateReason,labels,body,author) || {
+  all_issues=$(gh issue list --state all --limit "$issue_limit" --json number,title,state,stateReason,labels,body,author,closedAt) || {
     notify "が失敗" "gh で Issue を取得できません"
     exit 1
   }
@@ -572,6 +588,7 @@ case "$phase" in
   develop | improve | maintain) ;;
   stop)
     echo "段階が停止（stop）なので、どの回も起動しません" >> "$log"
+    sweep_note "段階が停止（stop）"
     exit 0
     ;;
   *)
@@ -598,7 +615,8 @@ fi
 # off にするのは、控えるとき、Fable の枠が尽きたとき、Fable の枠で止まった回が解除の時刻を残しているとき、
 # 5時間の枠が決まった使用率（既定 70%）以上のとき。Fable の回は1回で5時間の枠を3割近く使うので、始めると
 # 上限で止まりやすい。曜日と時間帯は問わない（Engineer の回は、下の「平日の日中」の決まりのまま）。
-# Planner と Auditor は、その回のモデル（CLAUDE_AUTO_DEV_PLAN_MODEL・CLAUDE_AUTO_DEV_REVIEW_MODEL。既定 fable）が
+# Planner と Auditor（毎日の回と全体の回）は、その回のモデル（CLAUDE_AUTO_DEV_PLAN_MODEL・CLAUDE_AUTO_DEV_REVIEW_MODEL・
+# CLAUDE_AUTO_DEV_SWEEP_MODEL。既定 fable）が
 # Fable のときだけ、off で休む。Fable でないモデル（Opus など）で動かすときは、off でも休ませない。
 # 休んでも節約にならず（1回で週の枠の 1% に届かない）、着手できる Issue が切れて Engineer も止まるため。
 # そのときも、全モデルの上限・起動の間隔（eco なら Engineer と同じ2時間おき）・平日の日中の決まりは、ほかの回と同じに効く。
@@ -609,12 +627,13 @@ is_fable_model() {
     *) return 1 ;;
   esac
 }
-# 役割（$1 は plan か review）の回を、Fable の条件で休ませるか
+# 役割（$1 は plan・review・sweep）の回を、Fable の条件で休ませるか
 rests_with_fable() {
   local model
   case "$1" in
     plan) model="${CLAUDE_AUTO_DEV_PLAN_MODEL:-fable}" ;;
     review) model="${CLAUDE_AUTO_DEV_REVIEW_MODEL:-fable}" ;;
+    sweep) model="${CLAUDE_AUTO_DEV_SWEEP_MODEL:-fable}" ;;
   esac
   [ "$fable" = off ] && is_fable_model "$model"
 }
@@ -627,6 +646,80 @@ if [ "$pace" = eco ] || [ "${fable_used:-0}" -ge 100 ] ||
   fable=off
 fi
 
+# Auditor の全体の回にするか決める。毎日の Auditor の回は、その日にマージされた PR の差分から見る。全体の回は、
+# 差分を使わずにデフォルトブランチの全体を読み、PR が積み重なってできた問題を直す Issue の案にする（auditor スキルの「全体の回」）。
+# Auditor の手順があるリポジトリで、段階に合わせて起動する。
+# - 改善は前の全体の回から14日、保守は30日。開発では、間隔では起動しない（変更が大きく、直してもまた崩れるため。落ち着いてから直す）
+# - 開発から改善か保守に変わったあとの最初の機会に、間隔によらず1回（上の「段階」で残した印）
+# - 手で動かしたとき（CLAUDE_AUTO_DEV_SWEEP_ONCE=1）は、段階・間隔・下の休む条件によらず1回。ほかのどの回よりも先に決める
+# 休む条件（手で動かしたときは見ない）: 前の全体の回からマージされた PR がない（読んでも前と同じ）、
+# 全体の回が作った Issue（auto-sweep）が3件以上開いたまま（直すのが追いついていない）。
+# Fable で動かすときは、手で動かしたときも、上の Fable の条件で休む。
+# 休んだ回は、前の全体の回の時刻も印も進めないので、次の機会に動く。
+# 毎日の回とは別の回で、同じ起動では両方を動かさない（毎日の回になった起動では、次の起動に回す）
+sweep_last_file="$state_dir/sweep-last/$name"
+sweep_rest_file="$state_dir/sweep-rest/$name"
+# 休んだ理由をログに残す。休みが続くあいだ、起動のたびにログのファイルを作らないよう、理由が前と同じなら残さない
+# （前の理由は sweep-rest/<名前> に残し、全体の回を起動したときに消す）
+sweep_rest() {
+  if [ -n "$sweep_once" ]; then
+    sweep_note "$1"
+  elif [ "$(cat "$sweep_rest_file" 2>/dev/null)" = "$1" ]; then
+    return 0
+  else
+    mkdir -p "$state_dir/sweep-rest"
+    echo "$1" > "$sweep_rest_file"
+  fi
+  echo "全体の回を休みます: $1" >> "$log"
+}
+# 起動するなら 0 を返す。案の上限を増やす回（段階が変わったあとの回と、手で動かした回）なら sweep_first を yes にし、
+# 前の全体の回の時刻（なければ30日前）を sweep_since に、それからマージされた PR を sweep_prs に入れる
+sweep_wanted() {
+  has_file .claude/auditor.md || return 1
+  sweep_first=no
+  if [ -n "$sweep_once" ]; then
+    sweep_first=yes
+  elif [ -f "$sweep_pending_file" ] && { [ "$phase" = improve ] || [ "$phase" = maintain ]; }; then
+    sweep_first=yes
+  else
+    case "$phase" in
+      improve) due "$sweep_last_file" "${CLAUDE_AUTO_DEV_SWEEP_INTERVAL:-1209600}" || return 1 ;;
+      maintain) due "$sweep_last_file" "${CLAUDE_AUTO_DEV_MAINTAIN_SWEEP_INTERVAL:-2592000}" || return 1 ;;
+      *) return 1 ;;
+    esac
+  fi
+  if rests_with_fable sweep; then
+    sweep_rest "Fable で動かす回を休む条件（Eco、Fable の枠、5時間の枠）に当たっている"
+    return 1
+  fi
+  sweep_before=$(cat "$sweep_last_file" 2>/dev/null)
+  case "$sweep_before" in '' | *[!0-9]*) sweep_before= ;; esac
+  sweep_since="${sweep_before:-$(($(date +%s) - 2592000))}"
+  fetch_all_issues
+  sweep_prs=$(set -o pipefail; gh pr list --state merged --limit 200 --json number,title,mergedAt |
+    jq -c --arg since "$(date -u -r "$sweep_since" +%Y-%m-%dT%H:%M:%SZ)" '[.[] | select((.mergedAt // "") >= $since)] | sort_by(.number)') || {
+    notify "が失敗" "gh で PR を取得できません"
+    exit 1
+  }
+  [ -z "$sweep_once" ] || return 0
+  if [ "$(jq '[.[] | select(.state == "OPEN" and ([.labels[].name] | index("auto-sweep")))] | length' <<< "$all_issues")" -ge 3 ]; then
+    sweep_rest "全体の回が作った Issue（auto-sweep）が 3 件以上開いたまま残っている"
+    return 1
+  fi
+  if [ "$sweep_prs" = "[]" ]; then
+    sweep_rest "前の全体の回（最初の回は直近30日）からマージされた PR がない"
+    return 1
+  fi
+}
+if [ -n "$sweep_once" ]; then
+  if ! has_file .claude/auditor.md; then
+    echo "全体の回を起動できません: リポジトリに .claude/auditor.md がありません" >&2
+    exit 1
+  fi
+  sweep_wanted || exit 0
+  mode=sweep
+fi
+
 # Auditor の回にするか決める。Auditor の手順があるリポジトリで、前の Auditor の回から決まった間隔（既定は1日）がたっていて、
 # まだ確かめていないものがあれば起動する。見るのは、Planner が作った Issue（auto-planned。作業中のものは除く）と、
 # マージされた PR（自動開発のものも、手元の作業のものも。Auditor の回より前に Engineer が終えることがあるため）。
@@ -635,7 +728,7 @@ fi
 # Fable を使える（上の off でない）ときに起動する。ほかの回より先に決める。
 # 前の Evaluator の回の時刻は、うまくいった回だけが残す（失敗した回は、次の起動でやり直す）
 evaluate_last_file="$state_dir/evaluate-last/$name"
-if [ "$fable" != off ] && has_file .claude/evaluator.md &&
+if [ "$mode" = implement ] && [ "$fable" != off ] && has_file .claude/evaluator.md &&
   due "$evaluate_last_file" "${CLAUDE_AUTO_DEV_EVALUATE_INTERVAL:-604800}"; then
   mode=evaluate
 fi
@@ -669,6 +762,11 @@ if [ "$mode" = implement ] && ! rests_with_fable review && has_file .claude/audi
   { [ "$review_targets" = "[]" ] && [ "$review_prs" = "[]" ]; } || mode=review
 fi
 
+# Auditor の全体の回を、毎日の回のあとに決める（決め方は上の「全体の回にするか決める」）
+if [ "$mode" = implement ] && sweep_wanted; then
+  mode=sweep
+fi
+
 # Researcher の回にするか決める。Researcher の手順（案を出す段と審査の段）があるリポジトリで、前の Researcher の回から決まった間隔
 # （既定は3日半）がたっていたら起動する。Planner は今ある材料から次の作業を Issue にするので、設計の残りと手直しに
 # 寄る。新しい案を考える回を分け、間隔を長くして使用量を抑える。
@@ -699,13 +797,17 @@ fi
 # 使用量の上限に当たった回が残した解除の時刻までは、どの回も Claude を起動しない。
 # 上限は全リポジトリで共有なので、ファイルもリポジトリごとに分けない
 usage_limit_file="$state_dir/usage-limit"
-[ "$(date +%s)" -ge "$(cat "$usage_limit_file" 2>/dev/null || echo 0)" ] || exit 0
+if [ "$(date +%s)" -lt "$(cat "$usage_limit_file" 2>/dev/null || echo 0)" ]; then
+  sweep_note "使用量の上限の解除を待っている"
+  exit 0
+fi
 
 # 平日の日中は、5時間の枠が残り少なければ起動しない。対話のセッションと同じ枠を使うので、残りを本人に空ける。
 # 夜間と土日は本人が使わないので、見ない
 weekday=$(date -r "$now" +%u)
 if [ "$weekday" -le 5 ] && [ "$hour" -ge "${CLAUDE_AUTO_DEV_TALK_FROM:-8}" ] &&
   [ "${hours_used:-0}" -ge "${CLAUDE_AUTO_DEV_TALK_RESERVE:-70}" ]; then
+  sweep_note "平日の日中で、5時間の枠が残り少ない"
   exit 0
 fi
 
@@ -717,9 +819,11 @@ fi
 
 # 速めるとき以外は、前に Claude を起動してから決まった時間がたつまで待つ（launchd の間隔が短くても、回を増やさない）。
 # 既定は、目標の近くで1時間、控えるときで2時間（呼ばれる時刻が数秒ずれても通るよう、少し短くしてある）
-# 保守の段階では、使用量によらず2時間おき（Eco と同じ間隔）
+# 保守の段階では、使用量によらず2時間おき（Eco と同じ間隔）。手で動かした全体の回は、本人が待っているので待たない
 pace_last_file="$state_dir/pace-last/$name"
-if [ "$phase" = maintain ]; then
+if [ -n "$sweep_once" ]; then
+  :
+elif [ "$phase" = maintain ]; then
   due "$pace_last_file" "${CLAUDE_AUTO_DEV_MAINTAIN_INTERVAL:-6900}" || exit 0
 else
   case "$pace" in
@@ -822,7 +926,7 @@ if [ "$mode" = plan ]; then
 fi
 # Auditor の回も同じ。auditor スキルと .claude/auditor.md をつなぎ、スキルがなければ Claude を起動せずに止める。
 # 前の Auditor の回の時刻（review-last）も、Auditor の回の中で残すので、まだ進めていない
-if [ "$mode" = review ]; then
+if [ "$mode" = review ] || [ "$mode" = sweep ]; then
   use_role_procedure auditor "の Auditor が失敗" "" || exit 1
 fi
 # Researcher の回も同じ。researcher スキルの段のファイルと .claude/researcher-<段>.md をつなぎ、
@@ -878,6 +982,7 @@ run_claude() {
     plan) event start Planner ;;
     explore) event start "Researcher（${stage}）" ;;
     review) event start Auditor ;;
+    sweep) event start "Auditor（全体の回）" ;;
     evaluate) event start Evaluator ;;
     tutor) event start "Tutor（${tutor_label}）" ;;
   esac
@@ -1326,13 +1431,17 @@ notion_prompt() { [ "$notion" != on ] || notion_note "$1"; }
 # 3行目が「depends: 01, #7」の案は、前提の Issue がある（01 は同じ回の案のファイル名、#7 は今ある Issue）。
 # 本文の先頭に「前提の Issue: #番号 …」と書き、auto-ready の代わりに auto-blocked を付ける（付け替えるのは上の処理）。
 # 同じ回の案を前提にできるのは、先に Issue になったものだけ。なっていなければ、その案は Issue にしない
+# Auditor の全体の回の案（必ず付けるラベルが auto-sweep）は、3行目が「kind: <番号> <名前>」（番号は 1〜6）、4行目が
+# 「confidence: high」か「confidence: medium」で、本文は5行目から（前提の行は読まない）。どちらかの形が違う案は Issue にしない。
+# p2 は、kind: の番号が 1〜3（境目の食い違い・不具合・設計との離れ）の案に必ず付け、4〜6 の案には付けない。
+# kind: と confidence: は、本文の末尾に1行で残す
 keep_failed() {
   [ -n "$failed_dir" ] || return 0
   mkdir -p "$failed_dir" && mv "$@" "$failed_dir"/
 }
 create_issues() {
   local base_label="$1" max="$2" by="$3" created=0 f url title labels_line auto_ready hold labels asked l p2 p2_used=0 line
-  local made=" " body_from deps d key
+  local made=" " body_from deps d key kind confidence
   shift 3
   for f in "$@"; do
     [ -f "$f" ] || continue
@@ -1351,7 +1460,21 @@ create_issues() {
     fi
     body_from=3
     deps=
+    kind=
     line=$(sed -n 3p "$f")
+    if [ "$base_label" = auto-sweep ]; then
+      kind=$(printf '%s\n' "$line" | sed 's/[[:space:]]*$//')
+      confidence=$(sed -n '4s/[[:space:]]*$//p' "$f")
+      if ! [[ "$kind" =~ ^kind:\ [1-6]\ +[^[:space:]] ]] ||
+        { [ "$confidence" != "confidence: high" ] && [ "$confidence" != "confidence: medium" ]; }; then
+        echo "kind: か confidence: の行の形が違うので Issue にしません: $(basename "$f")" >> "$log"
+        skipped=$((skipped + 1))
+        keep_failed "$f"
+        continue
+      fi
+      body_from=5
+      line=
+    fi
     case "$line" in
       depends:*)
         body_from=4
@@ -1410,6 +1533,8 @@ create_issues() {
     # Auditor が見つけた問題には、必ず付ける
     if [ "$base_label" = auto-finding ]; then
       p2=yes
+    elif [ "$base_label" = auto-sweep ]; then
+      case "$kind" in "kind: 1 "* | "kind: 2 "* | "kind: 3 "*) p2=yes ;; *) p2=no ;; esac
     elif [ "$hold" = yes ] || [ "$p2_used" -ge 1 ]; then
       p2=no
     fi
@@ -1425,6 +1550,7 @@ create_issues() {
     if url=$({
       [ -z "$deps" ] || printf '前提の Issue: %s\n\n' "$deps"
       tail -n +"$body_from" "$f"
+      [ -z "$kind" ] || printf '\n%s、%s\n' "$kind" "$confidence"
       printf '\n---\n🤖 自動開発ワークフロー（%s）が作成\n' "$by"
     } | gh issue create --title "$title" --body-file - "${labels[@]}" 2>> "$log"); then
       echo "$url" >> "$log"
@@ -1998,6 +2124,140 @@ $(tail -n +2 "$f")" &&
   done
   rm -rf "$review_dir"
   [ "$skipped" -eq 0 ] || notify "の Auditor" "反映できなかった結果が ${skipped} 件あります。ログ: ${log}"
+  exit 0
+fi
+
+# ---- Auditor の全体の回 ----
+# claude は、デフォルトブランチの全体を読んで、直す Issue の案を new-NN.md に書く（1行目がタイトル、2行目が「labels: …」、
+# 3行目が「kind: …」、4行目が「confidence: …」、5行目から本文）。Issue にするのはこのスクリプト（create_issues）。
+# 手順・権限・Notion の扱いは、毎日の Auditor の回と同じ作りに乗せる。違うのは、渡すもの、案の形と付くラベル、
+# 開発ログの「## 深く読んだ場所」を日付つきで残して次の全体の回に渡すこと（sweep-read/<名前>.tsv。1行が「日付 タブ パス」）
+sweep_read_file="$state_dir/sweep-read/$name.tsv"
+# 開発ログのファイル（$@）の「## 深く読んだ場所」の見出しの下（次の見出しまで）の「- パス」の行を、記録に足す。
+# 見出しがない、行がない、ファイルがないときは、何も足さない
+sweep_record_places() {
+  local day
+  day=$(date -r "$now" +%Y-%m-%d)
+  mkdir -p "$state_dir/sweep-read"
+  cat "$@" 2>/dev/null | awk -v day="$day" '
+    /^## / { on = ($0 ~ /^## 深く読んだ場所[[:space:]]*$/); next }
+    on && /^- / {
+      sub(/^-[[:space:]]+/, ""); gsub(/`/, ""); sub(/[[:space:]]+$/, "")
+      if ($0 != "" && $0 !~ /\t/ && !seen[$0]++) print day "\t" $0
+    }' >> "$sweep_read_file"
+}
+if [ "$mode" = sweep ]; then
+  sweep_dir="$state_dir/sweep/$name"
+  sweep_input="$state_dir/sweep-input/$name.md"
+  # Issue にできなかった案は、ログと同じ名前のディレクトリに残す（Planner の回と同じ）
+  failed_dir="$state_dir/sweep-failed/${log_name%.log}"
+  sweep_fail() {
+    rm -rf "$sweep_dir"
+    notify "の Auditor の全体の回が失敗" "${1}。ログ: ${log}"
+    exit "${2:-1}"
+  }
+  rm -rf "$sweep_dir"
+  mkdir -p "$sweep_dir" "$state_dir/sweep-input" "$state_dir/sweep-last" "$state_dir/sweep-pending"
+  # うまくいかなかった回も記録し、次の間隔まではくり返さない（毎日の回と同じ。失敗は通知するので、急ぐときは手で動かす）。
+  # 段階が変わった印と、休んだ理由の控えは、起動したので消す
+  sweep_pending=no
+  [ ! -f "$sweep_pending_file" ] || sweep_pending=yes
+  date +%s > "$sweep_last_file"
+  rm -f "$sweep_pending_file" "$sweep_rest_file"
+  sweep_max="${CLAUDE_AUTO_DEV_SWEEP_MAX:-5}"
+  [ "$sweep_first" = no ] || sweep_max="${CLAUDE_AUTO_DEV_SWEEP_FIRST_MAX:-10}"
+  if [ -n "$sweep_before" ]; then
+    sweep_since_label="前の全体の回（$(date -r "$sweep_before" +%Y-%m-%d)）から"
+  else
+    sweep_since_label="直近30日に（最初の全体の回なので）"
+  fi
+  echo "$all_issues" | jq -r --arg since "$(date -u -r $(($(date +%s) - 1209600)) +%Y-%m-%dT%H:%M:%SZ)" '
+    "# 開いている Issue（タイトルとラベル）\n",
+    (sort_by(.number)[] | select(.state == "OPEN")
+      | "- #\(.number) \(.title)（ラベル: \([.labels[].name] | if length == 0 then "なし" else join(", ") end)）"),
+    "\n# 直近14日に閉じた Issue（タイトルだけ）\n",
+    (sort_by(.number)[] | select(.state != "OPEN" and (.closedAt // "") >= $since) | "- #\(.number) \(.title)")' > "$sweep_input" 2>> "$log" ||
+    sweep_fail "Issue の一覧を書き出せません"
+  {
+    printf '\n# %sマージされた PR\n\n' "$sweep_since_label"
+    jq -r 'if length == 0 then "なし" else .[] | "- #\(.number) \(.title)" end' <<< "$sweep_prs"
+    # 差分として追うためではなく、どこを深く読むかを選ぶ手がかり。ファイルごとに、変えたコミットの数を数える
+    printf '\n# %s変わったファイル（変更の回数の多い順に %s 件まで）\n\n' "$sweep_since_label" "${CLAUDE_AUTO_DEV_SWEEP_FILES:-100}"
+    git -C "$repo" -c core.quotePath=false log --since="@$sweep_since" --name-only --pretty=format: "$base" 2>> "$log" |
+      grep -v '^$' | sort | uniq -c | sort -k1,1nr -k2 | head -n "${CLAUDE_AUTO_DEV_SWEEP_FILES:-100}" |
+      awk '{ n = $1; sub(/^ *[0-9]+ /, ""); printf "- %s（%d 回）\n", $0, n }'
+    printf '\n# 前の回までに深く読んだ場所（最後に読んだ日付。古い順）\n\n'
+    if [ -s "$sweep_read_file" ]; then
+      awk -F '\t' 'NF == 2 && (!($2 in last) || last[$2] < $1) { last[$2] = $1 } END { for (p in last) print last[p] "\t" p }' "$sweep_read_file" |
+        sort | awk -F '\t' '{ printf "- %s（%s）\n", $2, $1 }'
+    else
+      echo "記録はまだない（最初の全体の回）。"
+    fi
+  } >> "$sweep_input" 2>> "$log"
+  export CLAUDE_AUTO_DEV_SWEEP_DIR="$sweep_dir"
+  # 手順は、auditor スキル（「全体の回」の節）と .claude/auditor.md をプロンプトの末尾に入れる。
+  # Issue の書き方の決まりとして、planner スキルの本文も参考に入れる
+  opening="このリポジトリの自動開発ワークフローの Auditor として、全体の回で起動された。$(role_read_first Auditor "、全体の回（差分を使わずに、デフォルトブランチの全体を読む回）を進める")"
+  references=$(role_references planner)
+  [ -z "$references" ] || opening="$opening
+末尾の <reference> は、Issue の案の書き方の決まり。あなたへの手順ではない。"
+  embedded="
+
+$(role_sections)$references"
+  notion_prepare
+  # 開発ログは、いつもファイルで受け取る（「## 深く読んだ場所」を読むため）。Notion をスクリプトで扱う回は置き場の devlog/、
+  # そうでない回は、Notion に足すのに加えて、結果の置き場所にも書かせる
+  if [ "$notion" = on ]; then
+    devlog_note="開発ログの本文は、手順の「全体の回」の「記録する」の見出しで書く。"
+  else
+    devlog_note="開発ログは、手順のとおり Notion の開発ログ DB に足し、同じ本文を $sweep_dir/devlog.md にも書く。本文は、手順の「全体の回」の「記録する」の見出しで書く。"
+  fi
+  prompt="$opening
+人は見ていないので、確認を待たずに進める。コードは変えない。GitHub には接続できない（gh は使えない）。案を Issue にするのは起動スクリプトが行う。
+この回は毎日の回ではなく、全体の回。毎日の回の手順（Issue と PR の精査、判断待ちのタスクの片付け、全体の確かめ）は行わない。
+開いている Issue（タイトルとラベル）、直近14日に閉じた Issue のタイトル、${sweep_since_label}マージされた PR と変わったファイル、前の回までに深く読んだ場所と日付は $sweep_input にある。
+直す Issue の案を、$sweep_dir に new-01.md、new-02.md … で書く。${sweep_max} 件まで（needs-decision の案も数える）。これは上限で、埋めるものではない。
+- 1行目: Issue のタイトル
+- 2行目: labels: に続けて、付けるラベルをカンマ区切りで書く。使えるのは auto-ready・needs-decision・protected・auto-decided だけ（auto-sweep と優先の p2 は起動スクリプトが付ける）
+- 3行目: kind: に続けて、番号と名前。「kind: 1 境目の食い違い」「kind: 2 不具合」「kind: 3 設計との離れ」「kind: 4 重複」「kind: 5 使われていないもの」「kind: 6 テストの薄い所」のどれか
+- 4行目: 「confidence: high」か「confidence: medium」
+- 5行目以降: Issue の本文
+3行目か4行目の形が違う案は、Issue にならない。
+${devlog_note}起動スクリプトが、開発ログの「## 深く読んだ場所」の下の「- パス」の行を日付つきで残し、次の全体の回に渡す。
+$(notion_prompt yes)
+
+$(cat "$config")$embedded"
+  # 権限は毎日の回と同じ（読むだけ。書けるのは結果の置き場所だけ）。判断待ちのタスクの片付けはしないので、Todoist の完了は入れない
+  allowed=("${readonly_tools[@]}" "Edit(/$sweep_dir/**)")
+  add_dirs=("$state_dir/sweep-input" "$sweep_dir")
+  notion_tools yes
+  settings=$(sandbox_settings) || sweep_fail "サンドボックスの設定を組み立てられません（$name.sandbox.json を確かめてください）"
+  cd "$work" || sweep_fail "worktree に移動できません"
+  run_claude "${CLAUDE_AUTO_DEV_SWEEP_MODEL:-fable}"
+  if [ -f "$result.timeout" ]; then
+    rm -f "$result.timeout"
+    sweep_fail "時間の上限（${limit} 秒）を超えたので止めました"
+  fi
+  # 上限で止まったら反映せず、前の全体の回の時刻と段階が変わった印を戻して、解除のあとに間隔を待たずにやり直す
+  if hit_usage_limit; then
+    rm -rf "$sweep_dir"
+    if [ -n "$sweep_before" ]; then echo "$sweep_before" > "$sweep_last_file"; else rm -f "$sweep_last_file"; fi
+    [ "$sweep_pending" = no ] || : > "$sweep_pending_file"
+    if [ -n "$sweep_once" ]; then
+      notify "の Auditor の全体の回が上限で中断" "使用量の上限で止まりました。${limit_until} の解除のあとに、もう一度手で動かしてください"
+    else
+      notify "の Auditor の全体の回が上限で中断" "使用量の上限で止まりました。${limit_until} の解除のあとにやり直します"
+    fi
+    exit 0
+  fi
+  [ "$status" -eq 0 ] || sweep_fail "claude が終了コード ${status} で止まりました" "$status"
+
+  ensure_labels auto-sweep auto-ready needs-decision protected auto-decided p2
+  skipped=0
+  create_issues auto-sweep "$sweep_max" "Auditor の全体の回" "$sweep_dir"/new-*.md
+  if [ "$notion" = on ]; then sweep_record_places "$notion_dir"/devlog/*; else sweep_record_places "$sweep_dir/devlog.md"; fi
+  rm -rf "$sweep_dir"
+  [ "$skipped" -eq 0 ] || notify "の Auditor の全体の回" "Issue にできなかった案が ${skipped} 件あります。案: ${failed_dir}。ログ: ${log}"
   exit 0
 fi
 
