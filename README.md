@@ -49,7 +49,7 @@ macOS用の設定ファイル管理リポジトリ
 
 ### スクリプト
 - `bin/claude-team` - 共通のtmuxセッション `claude` に、指定ディレクトリでClaude Codeを2ペインと自動開発の監視（`claude-auto-dev-watch`）を1ペイン開くウィンドウを作る（リポジトリごとに1ウィンドウ）。シェルは`C-q + S`のポップアップで開く
-- `bin/claude-statusline` - Claude CodeのstatusLine（モデル・effort・トークン数・コンテキスト使用率など）
+- `bin/claude-statusline` - Claude CodeのstatusLine（モデル・effort・トークン数・コンテキスト使用率など）。端末の幅（`$TMUX_PANE`のペインの幅、なければ`/dev/tty`の幅。`CLAUDE_STATUSLINE_WIDTH`で上書きできる）に収まらないときだけ、🧠の前で2行に分ける
 - `bin/claude-context-guard` - Claude Codeのフック。コンテキストが自動圧縮に近づいたら（既定25万トークン）、圧縮前にNotionへ途中経過を記録するよう促す
 - `bin/claude-japanese-guard` - Claude CodeのStopフック。そのターンの応答の本文（コードの囲み・インラインのコード・URLを除く）が英語中心なら（英字40字以上で、日本語の文字が30%未満）止めて、日本語で書き直させる。止めたあとの書き直しでは止めない。しきい値は`CLAUDE_JAPANESE_MIN_LATIN`・`CLAUDE_JAPANESE_MIN_PERCENT`で変えられる
 - `bin/claude-auto-dev` - launchdなどから定期的に呼ばれ、リポジトリの`auto-ready`のIssueを1件、Claude Code（`claude -p`）にPRにさせる。手順は、engineerスキルとリポジトリの`.claude/engineer.md`。Issueがない回はClaudeを起動しない。`.claude/planner.md`があるリポジトリでは、決まった間隔でPlannerの回を起動して次の作業をIssueにし、`.claude/researcher-ideas.md`と`.claude/researcher-judge.md`があれば、新しい案を出して選ぶResearcherの回を起動し、`.claude/auditor.md`があれば、Plannerが作ったIssueとマージされたPRをAuditorの回で確かめ、`.claude/evaluator.md`があれば、週に1回、Botとスキルの働きぶりをEvaluatorの回で評価し、`.claude/tutor.md`があれば、火・金にTutorの仕入れの回を、日曜に振り返りの回を起動する。週の使用率を各回の出力から読み、3つの段階で動かし方を変える。週の経過に比例した目標より上ならEco（Engineerの回だけを2時間おき）、目標の近くならNormal（1時間おき）、土曜のリセット前の24時間だけBoost（1回の起動で6回まで続けて動かす。続ける回は、5時間の枠が70%を超えたら動かさない）。平日の日中は5時間の枠が70%を超えたら起動しない。Fableの回（Planner・Auditor・Researcher・Evaluator）は、5時間の枠が70%以上なら曜日と時間帯によらず始めない（`CLAUDE_AUTO_DEV_FABLE_RESERVE`で変えられる）。Fableの枠が80%を超えたらResearcherを休み、尽きたらAuditorとPlannerも休む。1日に1回、週の枠の使用率と、このペースで尽きる日時の見通しを通知する
@@ -62,13 +62,13 @@ macOS用の設定ファイル管理リポジトリ
 - `bin/claude-auto-dev-status` - `claude-auto-dev`の状況をまとめて出す（本人待ちの判断・PRとそのURL、実行中の回（`Engineer #12`・`Planner`・`Researcher`・`Auditor`・`Evaluator`のように役割の名前で出す）、作業中と次に着手するIssue、今日の回とかかった時間、次の起動と起動の見落とし、直近にClaudeが作った・決めたもの（`Planner が作成`・`Claude が決定`・`Auditor が発見`）、消えた通知）。Claudeは起動せず、GitHubと`claude-auto-dev`が残したファイルだけを読む。`--json`で集計をJSONで出す
 - `bin/claude-skill-install` - ほかの人が公開しているClaude Codeのスキルを、コミットを決めて`~/.claude/skills/`に置く。同じコミットが置いてあれば取得しない。自分が置いたのではないフォルダは置き換えない
 - `bin/claude-usage-refresh` - usage APIからプラン使用率を取得してキャッシュ（Claude Codeを起動していない間の利用もtmuxに反映する）。`--print`で、取得した時刻・週の枠の使った場所ごとの内訳・Fableが週の枠の何%を使ったかを足した要約を、1行のJSONで出す
-- `bin/tmux-claude-auto-dev` - `claude-auto-dev-status`の結果を、tmuxのステータスバーの2行目にリポジトリごとの絵文字と件数で表示（例: `🔧 kbi  🏃 #14 12m  🙋 1  🔀 2  │  foo  ✓  │  ⏩ 20:00  🔁 4  ⏳ 1h52m`）。結果は5分キャッシュし、古くなったら裏で取り直す。実行中の回は毎回ロックから読み、Engineerの回はIssueの番号（`#14`）、ほかの回は役割の名前（`Planner`・`Researcher`・`Auditor`・`Evaluator`）と経過時間で出す。ペース配分の段階がEcoかBoostのときは、次の起動の前に`🍃 Eco`・`🚀 Boost`を出す（Normalは出さない）。PRのレビューを動かすセルフホストランナー（composeのプロジェクトが`<リポジトリ名>-runner`のコンテナ）が止まっていれば、その前に`⚠ runner: <リポジトリ名>`を、Docker Desktopに届かなければ`⚠ Docker`を出す。ランナーの状況は60秒キャッシュする。`--popup`で凡例と状況の全文を出す（`C-q + A`）
+- `bin/tmux-claude-auto-dev` - `claude-auto-dev-status`の結果を、tmuxのステータスバーの上の行（ウィンドウの一覧の行の上）にリポジトリごとの絵文字と件数で表示（例: `🔧 kbi  🏃 #14 12m  🙋 1  🔀 2  │  foo  ✓  │  ⏩ 20:00  🔁 4  ⏳ 1h52m`）。環境変数`TMUX_AUTO_DEV_HIDE`（空白区切りのリポジトリ名）に書いたリポジトリは欄（🚨も含む）を出さない（`.tmux.conf`で`dotfiles zenn-content`を指定。⏩・🔁・⏳の合計と`--popup`には含める）。結果は5分キャッシュし、古くなったら裏で取り直す。実行中の回は毎回ロックから読み、Engineerの回はIssueの番号（`#14`）、ほかの回は役割の名前（`Planner`・`Researcher`・`Auditor`・`Evaluator`）と経過時間で出す。ペース配分の段階がEcoかBoostのときは、次の起動の前に`🍃 Eco`・`🚀 Boost`を出す（Normalは出さない）。PRのレビューを動かすセルフホストランナー（composeのプロジェクトが`<リポジトリ名>-runner`のコンテナ）が止まっていれば、その前に`⚠ runner: <リポジトリ名>`を、Docker Desktopに届かなければ`⚠ Docker`を出す。ランナーの状況は60秒キャッシュする。`--popup`で凡例と状況の全文を出す（`C-q + A`）
 - `bin/claude-auto-dev-watch` - 自動開発の監視用のペイン。リポジトリごとの状況（実行中の回（`Engineer #12`・`Planner`などの役割の名前と経過時間）、判断待ちとPRの番号とタイトル、次の起動、今日の回とかかった時間、見落とし・失敗）、実行中の回の手順（最後の5回のツールの呼び出し）と、全リポジトリのできごとを新しい順に流し続ける。判断待ちや失敗があればペインの枠を赤くする。`claude-team`が右下のペインで起動する。`C-q + M`で右下のペインを左右に割って開け閉めする（右の列のペインが1つだけなら上下に割るので、`claude-team`のウィンドウでは閉じる前の右下に戻る。今のペインのリポジトリの分だけを出す。`--repo`で指定もできる）
 - `bin/tmux-claude-notify` - Claude Codeのフック。ペインの状態（許可待ち・完了・作業中）をtmuxに記録し、効果音を鳴らす
 - `bin/tmux-claude-panes` - 現在のセッションのClaude Codeペイン数と、許可待ち・完了の数をtmuxに表示
 - `bin/tmux-claude-usage` - Claudeプラン使用率をtmuxに表示
 - `bin/tmux-help` - tmuxの使い方（キーの割り当てと画面の見かた）を用途ごとにまとめて出す。`C-q + ?`でポップアップに開く。`.tmux.conf`にキーを足したらここにも足す（足し忘れはテストで気づく）
-- `bin/tmux-weather` - wttr.inの天気をキャッシュしてtmuxに表示（既定30分。地点は環境変数`TMUX_WEATHER_LOCATION`で指定し、`~/.zprofile.local`などに書く）
+- `bin/tmux-weather` - wttr.inの天気を、地名を除いてキャッシュしてtmuxに表示（既定30分。地点は環境変数`TMUX_WEATHER_LOCATION`で指定し、`~/.zprofile.local`などに書く）
 
 ## 🚀 セットアップ
 

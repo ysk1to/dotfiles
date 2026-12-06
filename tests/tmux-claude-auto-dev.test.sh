@@ -264,4 +264,19 @@ running my-app '{"mode":"plan","issue":null,"started_at":1}'
 assert_eq "--running で実行中の回を名前ごとに JSON で出す" '{"my-app":{"mode":"plan","issue":null,"started_at":1}}' "$("$bin/tmux-claude-auto-dev" --running)"
 assert_eq "--running では gh を呼ばない" "0" "$(calls)"
 
+# ---- 出さないリポジトリ（TMUX_AUTO_DEV_HIDE）----
+setup
+next=$(date -j -f '%Y-%m-%d %H:%M:%S' '2026-11-18 18:00:00' +%s)
+echo "[$(repo '.ready = 3 | .runs.today.count = 1 | .runs.today.duration = 600'),
+  $(repo ".name = \"dotfiles\" | .label = \"dot\" | .decisions = [1] | .schedule.missed_at = 1 | .schedule.next_at = $next | .runs.today.count = 2 | .runs.today.duration = 1200"),
+  $(repo '.name = "zenn-content" | .label = "zenn" | .prs = [1]')]" > "$cache"
+assert_eq "TMUX_AUTO_DEV_HIDE の名前のリポジトリは欄を出さない（🚨 も出さない）。合計は全リポジトリのまま" \
+  "🔧 app  📥 3  │  ⏩ 18:00  🔁 3  ⏳ 30m" "$(TMUX_AUTO_DEV_HIDE='dotfiles zenn-content' show)"
+assert_eq "TMUX_AUTO_DEV_HIDE がなければすべて出す" \
+  "🔧 app  📥 3  │  dot  🙋 1  🚨  │  zenn  🔀 1  │  ⏩ 18:00  🔁 3  ⏳ 30m" "$(show)"
+assert_eq "名前の一部が同じだけのリポジトリは隠さない" \
+  "🔧 app  📥 3  │  dot  🙋 1  🚨  │  zenn  🔀 1  │  ⏩ 18:00  🔁 3  ⏳ 30m" "$(TMUX_AUTO_DEV_HIDE='dot zenn' show)"
+assert_eq "--popup は TMUX_AUTO_DEV_HIDE によらず状況の全文を出す" "yes" \
+  "$(TMUX_AUTO_DEV_HIDE='my-app dotfiles zenn-content' "$bin/tmux-claude-auto-dev" --popup | grep -q '状況の全文' && echo yes || echo no)"
+
 [ "$failures" -eq 0 ] || exit 1

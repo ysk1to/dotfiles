@@ -6,6 +6,9 @@
 # 文脈の作り直しになる場面では、🧠 の後ろに印を出す（線は claude-context-guard と同じ CLAUDE_CONTEXT_WARN_TOKENS）。
 # - プロンプトキャッシュが切れた: ❄️ キャッシュ切れ（作り直し 180K）
 # - 文脈が線以上: 🔀 モデル切替で作り直し
+# 端末の幅に収まらないときだけ、🧠 の前で2行に分ける。幅は CLAUDE_STATUSLINE_WIDTH（テスト用）→ tmux のペインの幅
+# （$TMUX_PANE があるとき）→ /dev/tty の幅の順に取り、取れなければ折り返さない。
+# Claude Code は右側に余白を使うので、4桁の余裕（margin）を見る
 
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/claude-rate-limits.json"
 input=$(cat)
@@ -21,12 +24,31 @@ fi
 cwd=$(echo "$input" | jq -r '.workspace.current_dir // .cwd // empty')
 branch=$([ -n "$cwd" ] && git -C "$cwd" --no-optional-locks branch --show-current 2>/dev/null)
 
+width=${CLAUDE_STATUSLINE_WIDTH:-}
+if [ -z "$width" ] && [ -n "${TMUX_PANE:-}" ]; then
+  width=$(tmux display -p -t "$TMUX_PANE" '#{pane_width}' 2>/dev/null)
+fi
+if [ -z "$width" ]; then
+  width=$(stty size 2>/dev/null < /dev/tty | cut -d ' ' -f 2)
+fi
+[[ "$width" =~ ^[0-9]+$ ]] || width=0
+
 # コンテキスト使用率は 50% 未満を緑、80% 未満を黄、それ以上を赤で表示する
-echo "$input" | jq -r --arg home "$HOME" --arg branch "$branch" --argjson line "${CLAUDE_CONTEXT_WARN_TOKENS:-150000}" '
+echo "$input" | jq -r --arg home "$HOME" --arg branch "$branch" --argjson line "${CLAUDE_CONTEXT_WARN_TOKENS:-150000}" \
+  --argjson width "$width" --argjson margin 4 '
   def esc(c): "\u001b[\(c)m";
   def paint(c): "\(esc(c))\(.)\(esc("0"))";
   def human: if . >= 1000 then "\(. / 100 | floor / 10)K" else "\(.)" end;
   def bar(p): (p / 10 | floor) as $n | ("▰" * $n) + ("▱" * (10 - $n));
+  # 端末での見た目の幅。色の指定を除き、全角・絵文字は2桁、異体字セレクタ（U+FE0F）は前の文字を絵文字にするので1桁足す
+  def display_width: gsub("\u001b\\[[0-9;]*m"; "") | explode
+    | map(if . == 65039 then 1
+          elif (. >= 4352 and . <= 4447) or (. >= 11904 and . <= 42191) or (. >= 44032 and . <= 55203)
+            or (. >= 63744 and . <= 64255) or (. >= 65072 and . <= 65103) or (. >= 65280 and . <= 65376)
+            or (. >= 65504 and . <= 65510) or (. >= 127744 and . <= 129791) or (. >= 131072) then 2
+          elif . == 8205 or (. >= 65024 and . <= 65038) then 0
+          else 1 end)
+    | add // 0;
   def effort_icon: {low: "🌱", medium: "⚡", high: "🔥", xhigh: "🚀", max: "💥"}[.] // "🔧";
   (.context_window.current_usage // {}) as $u
   | (($u.input_tokens // 0) + ($u.cache_creation_input_tokens // 0) + ($u.cache_read_input_tokens // 0)) as $tokens
@@ -45,5 +67,10 @@ echo "$input" | jq -r --arg home "$HOME" --arg branch "$branch" --argjson line "
       (if .session_name then "🔖 \(.session_name | paint("3;38;5;153"))" else empty end),
       "📦 \("v\(.version)" | paint("2"))"
     ]
-  | join(" \("│" | paint("2")) ")
+  | " \("│" | paint("2")) " as $sep
+  | join($sep) as $one
+  | (map(startswith("🧠")) | index(true)) as $brain
+  | if $width > 0 and $brain != null and $brain > 0 and ($one | display_width) > $width - $margin
+    then (.[:$brain] | join($sep)) + "\n" + (.[$brain:] | join($sep))
+    else $one end
 '

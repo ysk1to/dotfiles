@@ -1,7 +1,7 @@
 #!/bin/bash
 # wttr.in の天気を tmux のステータスバー向けに出力する。
 # status-interval ごとに外部 API を叩かないよう、結果を一定時間キャッシュする。
-# 例: Tokyo: ☀️ +18°C
+# 例: ☀️ +18°C（wttr.in の format=3 は「地名: 天気 気温」を返すので、地名を除いて出す）
 # 使い方: tmux-weather [地点]
 #   地点を省略したときは TMUX_WEATHER_LOCATION を使う（~/.zprofile.local などに書き、リポジトリには書かない）
 #   どちらもなければ wttr.in が IP から地点を推定する
@@ -12,9 +12,12 @@ ttl="${TMUX_WEATHER_TTL:-1800}"
 fetch="${TMUX_WEATHER_FETCH:-curl -fsS --max-time 5}"
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/tmux-weather-${location:-auto}.txt"
 
+# 地名（先頭の「…: 」）を除く。前の形（地名つき）のキャッシュもこれを通して出す
+strip_location() { sed 's/^[^:]*: //'; }
+
 # キャッシュが有効期間内ならそのまま使う
 if [ -f "$cache" ] && [ $(( $(date +%s) - $(stat -f %m "$cache") )) -lt "$ttl" ]; then
-  cat "$cache"
+  strip_location < "$cache"
   exit 0
 fi
 
@@ -22,10 +25,11 @@ weather=$($fetch "https://wttr.in/$location?format=3" 2>/dev/null)
 
 # 取得に失敗したら古いキャッシュを出す（オフライン時に空にしない）
 if [ -z "$weather" ] || [[ "$weather" == *"Unknown"* ]]; then
-  [ -f "$cache" ] && cat "$cache"
+  [ -f "$cache" ] && strip_location < "$cache"
   exit 0
 fi
 
+weather=$(strip_location <<< "$weather")
 mkdir -p "$(dirname "$cache")"
 echo "$weather" > "$cache.tmp" && mv "$cache.tmp" "$cache"
 echo "$weather"

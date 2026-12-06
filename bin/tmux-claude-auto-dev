@@ -13,6 +13,7 @@
 #   --runners でセルフホストランナーの警告だけを出す（止まっていなければ何も出さない）
 # status-interval ごとに gh を呼ばないよう、結果をキャッシュし、古くなったら裏で取り直す（待たせない）。
 # キャッシュの有効期間は TMUX_AUTO_DEV_TTL（秒、既定 300）で変更できる。
+# TMUX_AUTO_DEV_HIDE（リポジトリ名を空白区切り）に書いたリポジトリは、欄を出さない（合計には含める。--popup はすべて出す）
 # 実行中の回はすぐ変わるので、キャッシュでなく claude-auto-dev のロックを毎回読む
 
 status="${TMUX_AUTO_DEV_STATUS:-$(dirname "$0")/claude-auto-dev-status}"
@@ -103,7 +104,8 @@ fi
 
 [ -f "$cache" ] || { echo "🔧 …"; exit 0; }
 
-jq -r --argjson running "$running" --argjson now "$now" --arg pace "$pace" --arg runners "$runners" '
+jq -r --argjson running "$running" --argjson now "$now" --arg pace "$pace" --arg runners "$runners" \
+  --arg hide "${TMUX_AUTO_DEV_HIDE:-}" '
   def duration: (. / 60 | round) as $m | if $m >= 60 then "\($m / 60 | floor)h\($m % 60 | tostring | if length < 2 then "0" + . else . end)m" else "\($m)m" end;
   def elapsed: (($now - .) / 60 | floor) as $m | if $m >= 60 then "\($m / 60 | floor)h\($m % 60 | tostring | if length < 2 then "0" + . else . end)m" else "\($m)m" end;
   def run: if .mode == "implement" then "#\(.issue)" elif .mode == "plan" then "Planner" elif .mode == "explore" then "Researcher" elif .mode == "review" then "Auditor" elif .mode == "evaluate" then "Evaluator" else .mode end + " \(.started_at | elapsed)";
@@ -124,5 +126,6 @@ jq -r --argjson running "$running" --argjson now "$now" --arg pace "$pace" --arg
        if $pace != "" then $pace else empty end,
        if $next then "⏩ \($next | strflocaltime("%H:%M"))" else empty end,
        if $count > 0 then "🔁 \($count)  ⏳ \($duration | duration)" else empty end] as $total
-    | "🔧 " + ([.[] | segment] + (if ($total | length) > 0 then [$total | join("  ")] else [] end) | join("  │  "))
+    | ($hide | split(" ") | map(select(. != ""))) as $hidden
+    | "🔧 " + ([.[] | select(.name as $n | $hidden | index([$n]) | not) | segment] + (if ($total | length) > 0 then [$total | join("  ")] else [] end) | join("  │  "))
   end' "$cache" 2>/dev/null
