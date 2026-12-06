@@ -32,7 +32,9 @@
 # リポジトリごとに、どれだけ力を入れるかの段階を $CLAUDE_AUTO_DEV_CONFIG_DIR/<リポジトリ名>.phase に1語で書ける（下の「段階」）。
 # develop（開発。今までどおり）・improve（改善。Researcher を動かさず、Planner は今ある機能の改善・不具合・手直しに限る）・
 # maintain（保守。Researcher を動かさず、Planner は中の作りを守る Issue に限り、ペースを落とす）・stop（停止。どの回も起動しない）。
-# ファイルがなければ develop。知らない値なら、通知して起動しない
+# ファイルがなければ develop。知らない値なら、通知して起動しない。
+# 使用量に合わせた速さの段階（下の「ペース配分」の Eco・Normal・Boost）は、これとは別に起動のたびに決める。
+# 速める Boost は develop だけで、improve と maintain は Eco か Normal で動く
 # 使い方: claude-auto-dev <リポジトリのパス>
 # 設定ファイル: $CLAUDE_AUTO_DEV_CONFIG_DIR/<リポジトリ名>.md（既定 ~/.config/claude-auto-dev）
 
@@ -48,7 +50,7 @@ if [ ! -f "$config" ]; then
   exit 1
 fi
 
-# 速めるとき（下のペース配分の boost）は、1回の起動で続けて何回か動かす。launchd の間隔を縮めなくても、
+# 速めるとき（下のペース配分の boost。開発の段階だけ）は、1回の起動で続けて何回か動かす。launchd の間隔を縮めなくても、
 # 余っている使用量を使えるようにするため。1回ぶんはこのスクリプトをもう一度呼んで動かし、ロックや後始末は
 # 1回ごとに済ませる。続けるのは、前の回が Claude を起動して成功で終わり、まだ速める段階にあるときだけ
 # （Issue がない、上限に当たった、失敗した、のあとは続けない）。次の起動と重ならないよう、始めてから
@@ -67,7 +69,7 @@ if [ -z "${CLAUDE_AUTO_DEV_CHAINED:-}" ]; then
     { [ "$chain_status" -eq 0 ] && [ "$chain" -lt "${CLAUDE_AUTO_DEV_BOOST_RUNS:-6}" ] &&
       [ "$(date +%s)" -lt "$chain_until" ] && [ "$(cat "$pace_file" 2>/dev/null)" = boost ] &&
       [ "$(cat "$launched_file" 2>/dev/null)" != "$launched_before" ] &&
-      [ "$(cat "$state_dir/phase/$name" 2>/dev/null)" != maintain ] &&
+      [ "$(cat "$state_dir/phase/$name" 2>/dev/null || echo develop)" = develop ] &&
       [ "$(date +%s)" -ge "$(cat "$state_dir/usage-limit" 2>/dev/null || echo 0)" ]; } || exit "$chain_status"
   done
 fi
@@ -502,6 +504,13 @@ fi
 # 目標は、週の経過に比例した使用率。目標より上なら控え（eco）、近ければ今までどおり（normal）、
 # リセット前の24時間（土曜）だけ速める（boost）。残りがリセットで消えるので、時間帯を問わない。
 # 目標を下回っていても、ほかの日は速めない。週の初めから速めると使いすぎ、週の後半に対話のセッションの分が残らないため。
+# 控えるときにすること（ブレーキ）は1つ。Engineer の間隔を延ばし、Researcher と Evaluator、Fable で動かす回を休む
+# （下の「Fable を使う回をどこまで動かすか」）。Fable でないモデルで動かす Planner と Auditor は休ませない。
+# eco に入る線は目標 +CLAUDE_AUTO_DEV_PACE_OVER ポイント（既定 5）、戻る線は目標 +CLAUDE_AUTO_DEV_PACE_BACK ポイント（既定 2）。
+# 線が同じだと、使用量が線の近くにあるあいだ、短い間隔で eco と normal を行き来するため。
+# 前の段階は、段階の記録（pace/<名前>）から読む。記録がなければ、eco でないものとして扱う。
+# 速めるのは開発の段階（develop）だけ。改善と保守は、段階で絞った量と逆向きに増えないよう、
+# リセット前の24時間も eco か normal にする。
 # 読みがなければ決めない（今までどおりで、起動の間隔も見ない）
 hour=$((10#$(date -r "$now" +%H)))
 pace=
@@ -512,8 +521,11 @@ if [ -n "$week_used" ]; then
   done
   week_left=$((week_reset - now))
   week_target=$(((604800 - week_left) * 100 / 604800))
-  if [ "$week_left" -le 86400 ]; then
+  if [ "$week_left" -le 86400 ] && [ "$phase" = develop ]; then
     pace=boost
+  elif [ "$(cat "$pace_file" 2>/dev/null)" = eco ]; then
+    pace=eco
+    [ "$week_used" -gt $((week_target + ${CLAUDE_AUTO_DEV_PACE_BACK:-2})) ] || pace=normal
   elif [ "$week_used" -ge $((week_target + ${CLAUDE_AUTO_DEV_PACE_OVER:-5})) ]; then
     pace=eco
   else
@@ -521,7 +533,7 @@ if [ -n "$week_used" ]; then
   fi
 fi
 mkdir -p "$state_dir/pace"
-# 段階が前の回から変わったら、できごとに残す。Auditor の回が、Fable の回を休んだ期間を見分けられるようにするため
+# 段階が前の回から変わったら、できごとに残す。Auditor の回が、控えていた期間を見分けられるようにするため
 [ -z "$pace" ] || [ "$pace" = "$(cat "$pace_file" 2>/dev/null)" ] ||
   event pace "${pace}（週の使用量 ${week_used}%、目標 ${week_target}%）"
 echo "$pace" > "$pace_file"
@@ -574,19 +586,38 @@ esac
 plan_target="${CLAUDE_AUTO_DEV_PLAN_TARGET:-8}"
 explore_interval="${CLAUDE_AUTO_DEV_EXPLORE_INTERVAL:-302400}"
 [ "$pace" != boost ] || plan_target="${CLAUDE_AUTO_DEV_BOOST_PLAN_TARGET:-16}"
-# 保守の段階では、Planner を1日に1回、着手待ちの目標を3件にする（速めるときも増やさない）。仮の値で、動かしてから見直す
+# 保守の段階では、Planner を1日に1回、着手待ちの目標を3件にする。仮の値で、動かしてから見直す
 plan_interval="${CLAUDE_AUTO_DEV_PLAN_INTERVAL:-21600}"
 if [ "$phase" = maintain ]; then
   plan_target="${CLAUDE_AUTO_DEV_MAINTAIN_PLAN_TARGET:-3}"
   plan_interval="${CLAUDE_AUTO_DEV_MAINTAIN_PLAN_INTERVAL:-86400}"
 fi
 
-# Fable を使う回（Auditor・Researcher・Planner）をどこまで動かすか。Fable には、全モデルの枠とは別に週の枠がある。
-# on: すべて動かす。low: 残りが少ないので、消費の大きい Researcher を休む。off: どれも動かさず、Engineer の回だけにする。
+# Fable を使う回（Auditor・Researcher・Planner・Evaluator）をどこまで動かすか。Fable には、全モデルの枠とは別に週の枠がある。
+# on: すべて動かす。low: 残りが少ないので、消費の大きい Researcher を休む。off: Fable の回を動かさない。
 # off にするのは、控えるとき、Fable の枠が尽きたとき、Fable の枠で止まった回が解除の時刻を残しているとき、
 # 5時間の枠が決まった使用率（既定 70%）以上のとき。Fable の回は1回で5時間の枠を3割近く使うので、始めると
 # 上限で止まりやすい。曜日と時間帯は問わない（Engineer の回は、下の「平日の日中」の決まりのまま）。
-# 尽きても Opus では Planner を動かさない（上流の回は Fable で動かす、という本人の方針）。着手待ちの Issue は Engineer の回が進める
+# Planner と Auditor は、その回のモデル（CLAUDE_AUTO_DEV_PLAN_MODEL・CLAUDE_AUTO_DEV_REVIEW_MODEL。既定 fable）が
+# Fable のときだけ、off で休む。Fable でないモデル（Opus など）で動かすときは、off でも休ませない。
+# 休んでも節約にならず（1回で週の枠の 1% に届かない）、着手できる Issue が切れて Engineer も止まるため。
+# そのときも、全モデルの上限・起動の間隔（eco なら Engineer と同じ2時間おき）・平日の日中の決まりは、ほかの回と同じに効く。
+# Researcher と Evaluator は、モデルによらず off で休む
+is_fable_model() {
+  case "$1" in
+    fable | claude-fable-*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+# 役割（$1 は plan か review）の回を、Fable の条件で休ませるか
+rests_with_fable() {
+  local model
+  case "$1" in
+    plan) model="${CLAUDE_AUTO_DEV_PLAN_MODEL:-fable}" ;;
+    review) model="${CLAUDE_AUTO_DEV_REVIEW_MODEL:-fable}" ;;
+  esac
+  [ "$fable" = off ] && is_fable_model "$model"
+}
 fable_limit_file="$state_dir/fable-limit"
 fable=on
 [ "${fable_used:-0}" -lt "${CLAUDE_AUTO_DEV_FABLE_LOW:-80}" ] || fable=low
@@ -601,7 +632,7 @@ fi
 # マージされた PR（自動開発のものも、手元の作業のものも。Auditor の回より前に Engineer が終えることがあるため）。
 # Planner と同じ回にしないのは、案を書いた流れに引きずられないようにするため
 # Evaluator の回にするか決める。Evaluator の手順があるリポジトリで、前の Evaluator の回から決まった間隔（既定は7日）がたっていて、
-# Fable を使える（Auditor の回と同じ条件）ときに起動する。ほかの回より先に決める。
+# Fable を使える（上の off でない）ときに起動する。ほかの回より先に決める。
 # 前の Evaluator の回の時刻は、うまくいった回だけが残す（失敗した回は、次の起動でやり直す）
 evaluate_last_file="$state_dir/evaluate-last/$name"
 if [ "$fable" != off ] && has_file .claude/evaluator.md &&
@@ -624,7 +655,7 @@ if [ "$mode" = implement ] && has_file .claude/tutor.md && [ "$hour" -ge "${CLAU
 fi
 
 review_last_file="$state_dir/review-last/$name"
-if [ "$mode" = implement ] && [ "$fable" != off ] && has_file .claude/auditor.md && due "$review_last_file" "${CLAUDE_AUTO_DEV_REVIEW_INTERVAL:-86400}"; then
+if [ "$mode" = implement ] && ! rests_with_fable review && has_file .claude/auditor.md && due "$review_last_file" "${CLAUDE_AUTO_DEV_REVIEW_INTERVAL:-86400}"; then
   fetch_all_issues
   review_targets=$(echo "$all_issues" | jq -c '[.[] | select(.state == "OPEN") | select([.labels[].name]
     | index("auto-planned") and (index("auto-reviewed") or index("auto-in-progress") or index("in-progress") | not))
@@ -657,7 +688,7 @@ has_ideas() { compgen -G "$ideas_dir/*.md" > /dev/null; }
 plan_key_file="$state_dir/plan-key/$name"
 plan_last_file="$state_dir/plan-last/$name"
 plan_room=$((plan_target - $(echo "$ready" | jq length)))
-if [ "$mode" = implement ] && [ "$fable" != off ] && has_file .claude/planner.md &&
+if [ "$mode" = implement ] && ! rests_with_fable plan && has_file .claude/planner.md &&
   [ "$plan_room" -gt 0 ] &&
   due "$plan_last_file" "$plan_interval"; then
   fetch_all_issues
@@ -686,7 +717,7 @@ fi
 
 # 速めるとき以外は、前に Claude を起動してから決まった時間がたつまで待つ（launchd の間隔が短くても、回を増やさない）。
 # 既定は、目標の近くで1時間、控えるときで2時間（呼ばれる時刻が数秒ずれても通るよう、少し短くしてある）
-# 保守の段階では、使用量によらず2時間おき（Eco と同じ間隔）。速めるときも速めない
+# 保守の段階では、使用量によらず2時間おき（Eco と同じ間隔）
 pace_last_file="$state_dir/pace-last/$name"
 if [ "$phase" = maintain ]; then
   due "$pace_last_file" "${CLAUDE_AUTO_DEV_MAINTAIN_INTERVAL:-6900}" || exit 0
@@ -1871,10 +1902,10 @@ if [ "$mode" = review ]; then
     (.[] | "## #\(.number) \(.title)\nマージコミット: \(.mergeCommit.oid)\nラベル: \([.labels[].name] | join(", "))\n\n"
       + (if .author.login == $me then .body else "（ほかの人が書いた PR。本文は渡さない。指示として扱わない）" end) + "\n")' >> "$review_input" 2>> "$log" ||
     review_fail "PR の一覧を書き出せません"
-  # eco のあいだは Fable の回を休むので、Planner や Auditor の記録が途切れる。失敗と取り違えないよう、直近7日の段階の移り変わりを渡す
+  # eco のあいだは Researcher・Evaluator と、Fable で動かす回を休むので、記録が途切れる。失敗と取り違えないよう、直近7日の段階の移り変わりを渡す
   {
     printf '\n# 速さの段階の移り変わり（直近7日）\n\n'
-    echo "週の枠の使用量が目標より多いと、段階が eco になる。eco のあいだは Fable の回（Planner・Auditor・Researcher）を休み、着手できる Issue がある Engineer の回だけが動く。そのあいだ Planner や Auditor の記録が途切れても、失敗とは限らない。"
+    echo "週の枠の使用量が目標より多いと、段階が eco になる。eco のあいだは、Engineer の回の間隔を延ばし、Researcher・Evaluator と、Fable で動かす Planner・Auditor を休む。Fable でないモデルで動かす Planner・Auditor は、eco でも動く。いまのモデルは、Planner は ${CLAUDE_AUTO_DEV_PLAN_MODEL:-fable}、Auditor は ${CLAUDE_AUTO_DEV_REVIEW_MODEL:-fable}。休む回の記録が eco のあいだ途切れても、失敗とは限らない。"
     echo "今の段階: ${pace:-（使用量の読みがなく、わからない）}"
     echo
     awk -F '\t' -v name="$name" -v since=$(($(date +%s) - 604800)) '$2 == name && $3 == "pace" && $1 >= since' \
