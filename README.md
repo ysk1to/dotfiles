@@ -67,6 +67,7 @@ macOS用の設定ファイル管理リポジトリ
 - `bin/tmux-claude-notify` - Claude Codeのフック。ペインの状態（許可待ち・完了・作業中）をtmuxに記録し、効果音を鳴らす
 - `bin/tmux-claude-panes` - 現在のセッションのClaude Codeペイン数と、許可待ち・完了の数をtmuxに表示
 - `bin/tmux-claude-usage` - Claudeプラン使用率をtmuxに表示
+- `bin/tmux-services` - 外のサービスの状態を、tmuxのステータスバーの上の行の右端に絵文字で表示。いまはHealthchecks.ioのチェック（毎日の実行）だけを読む。すべてup（new・pausedは数えない）なら`🌐 ✓`、downは`🔴 <略称>`、grace（遅れ）は`⏰ <略称>`をdownから並べる。略称はチェック名の最初の語を`~/.config/claude-auto-dev/labels`で引き、なければ先頭3文字。APIのキー（読み取り専用）はKeychainの`healthchecks-api-keys`に空白区切りで複数置け、すべてのキーの結果を合わせる（`security add-generic-password -s healthchecks-api-keys -a "$USER" -w '<キー1> <キー2>'`）。結果は5分キャッシュし、古くなったら裏で取り直す。1つのキーでも失敗したら前のキャッシュを残し、キャッシュが30分より古ければ`❓`を添える。`--popup`で取り直してから全チェックの名前・状態・最後のpingの時刻を出す（`C-q + W`）
 - `bin/tmux-help` - tmuxの使い方（キーの割り当てと画面の見かた）を用途ごとにまとめて出す。`C-q + ?`でポップアップに開く。`.tmux.conf`にキーを足したらここにも足す（足し忘れはテストで気づく）
 - `bin/tmux-weather` - wttr.inの天気を、地名を除いてキャッシュしてtmuxに表示（既定30分。地点は環境変数`TMUX_WEATHER_LOCATION`で指定し、`~/.zprofile.local`などに書く）
 
