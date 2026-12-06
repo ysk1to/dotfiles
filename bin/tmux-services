@@ -1,13 +1,19 @@
 #!/bin/bash
-# 外のサービスの状態を、tmux のステータスバー（1行目の右端）向けに絵文字で出力する。いまは Healthchecks.io のチェックだけを読む。
-# 例: 🌐 ✓ / 🌐 🔴 kbi  ⏰ aki / 🌐 ✓  ❓
-#   すべて up（new・paused は数えない）なら ✓。down は 🔴、grace（遅れ）は ⏰ と略称を、down から並べる
-#   略称はチェック名の最初の語を $CLAUDE_AUTO_DEV_CONFIG_DIR/labels（「リポジトリ名 略称」を1行1つ）で引き、なければ先頭3文字
+# 外のサービスの状態を、tmux のステータスバー（1行目の右端）向けに絵文字で出力する。
+# Healthchecks.io のチェック（毎日の実行）と、UptimeRobot のモニター（サイトの死活）を読む。
+# 例: 🌐 ✓ / 🌐 🚫 kei  🔴 kbi  ⏰ aki / 🌐 ✓  ❓
+#   すべて正常なら ✓。落ちたモニターは 🚫、down のチェックは 🔴、grace（遅れ）のチェックは ⏰ と略称を、この順に並べる
+#   チェックは new・paused を数えない。モニターは status の 8（落ちていそう）・9（落ちた）を 🚫 にし、0（paused）・1（まだ確かめていない）は数えない
+#   略称はチェック名・モニター名の最初の語（モニターは最初の . より前）を $CLAUDE_AUTO_DEV_CONFIG_DIR/labels
+#   （「リポジトリ名 略称」を1行1つ）で引き、なければ先頭3文字
 #   取り直しに失敗が続き、キャッシュが30分（TMUX_SERVICES_STALE 秒）より古ければ ❓ を添える。キャッシュがまだなければ …
 # 使い方: tmux-services [--popup]
-#   --popup で取り直してから、全チェックの名前・状態・最後の ping の時刻（ローカルの時刻）を出す（tmux の display-popup から呼ぶ）
-# API のキーは Keychain の healthchecks-api-keys（読み取り専用のキーを空白で区切って複数。プロジェクトごと）。すべてのキーの結果を合わせる。
-# キーと URL は出力に出さない（curl のエラーも捨てる）。キーは ps で見えないよう、ヘッダーを標準入力で curl に渡す
+#   --popup で取り直してから、全チェックの名前・状態・最後の ping の時刻（ローカルの時刻）と、
+#   全モニターの名前・状態・URL を出す（tmux の display-popup から呼ぶ）
+# API のキーは Keychain に置く（どちらも読み取り専用。片方しかなければ、あるほうだけ読む）
+#   healthchecks-api-keys: Healthchecks.io のキーを空白で区切って複数（プロジェクトごと）。すべてのキーの結果を合わせる
+#   uptimerobot-api-key: UptimeRobot のキー1つ
+# キーと API の URL は出力に出さない（curl のエラーも捨てる）。キーは ps で見えないよう、標準入力で curl に渡す
 # status-interval ごとに API を呼ばないよう、結果をキャッシュし、古くなったら裏で取り直す（待たせない）。
 # キャッシュの有効期間は TMUX_SERVICES_TTL（秒、既定 300）で変更できる。失敗したら前のキャッシュを残す
 
@@ -17,48 +23,62 @@ cache="${XDG_CACHE_HOME:-$HOME/.cache}/tmux-services.json"
 ttl="${TMUX_SERVICES_TTL:-300}"
 stale="${TMUX_SERVICES_STALE:-1800}"
 config_dir="${CLAUDE_AUTO_DEV_CONFIG_DIR:-$HOME/.config/claude-auto-dev}"
-api="https://healthchecks.io/api/v3/checks/"
+hc_api="https://healthchecks.io/api/v3/checks/"
+ur_api="https://api.uptimerobot.com/v2/getMonitors"
 
-# すべてのキーで取り、{name, status, last_ping} の配列にまとめてキャッシュに入れる。1つでも失敗したら、キャッシュは変えない
-# （一部のチェックが消えて ✓ に見えないようにするため）
+# すべてのキーで取り、チェックの {name, status, last_ping} と、モニターの {source: "uptimerobot", name, url, status} を
+# 1つの配列にまとめてキャッシュに入れる。1つでも失敗したら（UptimeRobot の stat が ok でないときも）、キャッシュは変えない
+# （一部のチェックやモニターが消えて ✓ に見えないようにするため）
 fetch() {
-  local keys key out="$cache.tmp.$$" ok=0
-  keys=$("$security" find-generic-password -s healthchecks-api-keys -w 2>/dev/null) || return 1
-  [ -n "$keys" ] || return 1
+  local hc_keys ur_key key out="$cache.tmp.$$" ok=0
+  hc_keys=$("$security" find-generic-password -s healthchecks-api-keys -w 2>/dev/null)
+  ur_key=$("$security" find-generic-password -s uptimerobot-api-key -w 2>/dev/null)
+  [ -n "$hc_keys" ] || [ -n "$ur_key" ] || return 1
   mkdir -p "$(dirname "$cache")"
-  : > "$out"
-  for key in $keys; do
-    printf 'X-Api-Key: %s\n' "$key" | "$curl" -fsS --max-time 10 -H @- "$api" >> "$out" 2>/dev/null || { ok=1; break; }
-    echo >> "$out"
+  : > "$out.hc"
+  : > "$out.ur"
+  for key in $hc_keys; do
+    printf 'X-Api-Key: %s\n' "$key" | "$curl" -fsS --max-time 10 -H @- "$hc_api" >> "$out.hc" 2>/dev/null || { ok=1; break; }
+    echo >> "$out.hc"
   done
+  if [ "$ok" -eq 0 ] && [ -n "$ur_key" ]; then
+    printf 'api_key=%s&format=json' "$ur_key" | "$curl" -fsS --max-time 10 --data @- "$ur_api" > "$out.ur" 2>/dev/null || ok=1
+  fi
   if [ "$ok" -eq 0 ] &&
-    jq -se 'all(.checks | type == "array")' "$out" > /dev/null 2>&1 &&
-    jq -sc '[.[].checks[] | {name, status, last_ping}]' "$out" > "$out.merged" 2>/dev/null; then
+    jq -nce --slurpfile hc "$out.hc" --slurpfile ur "$out.ur" '
+      if ($hc | all(.checks | type == "array")) and ($ur | all(.stat == "ok" and (.monitors | type == "array")))
+      then [$hc[].checks[] | {name, status, last_ping}] + [$ur[].monitors[] | {source: "uptimerobot", name: .friendly_name, url, status}]
+      else false end' > "$out.merged" 2>/dev/null; then
     mv "$out.merged" "$cache"
-    rm -f "$out"
+    rm -f "$out.hc" "$out.ur"
     return 0
   fi
-  rm -f "$out" "$out.merged"
+  rm -f "$out.hc" "$out.ur" "$out.merged"
   return 1
 }
 
 age() { echo $(($(date +%s) - $(stat -f %m "$1" 2>/dev/null || echo 0))); }
 
 if [ "$1" = --popup ]; then
-  echo "🔴 down 止まっている  ⏰ grace 遅れている  ✓ up  new まだ ping がない  paused 止めてある"
+  echo "チェック: 🔴 down 止まっている  ⏰ grace 遅れている  ✓ up  new まだ ping がない  paused 止めてある"
+  echo "サイト:   🚫 down 落ちた  🚫 down? 落ちていそう  ✓ up  new まだ確かめていない  paused 止めてある"
   echo
   if ! fetch; then
     if [ -f "$cache" ]; then
       echo "取り直せませんでした（$(date -r "$(stat -f %m "$cache")" '+%m/%d %H:%M') の結果を出します）"
     else
-      echo "取り直せませんでした（Keychain の healthchecks-api-keys とネットワークを確かめてください）"
+      echo "取り直せませんでした（Keychain の healthchecks-api-keys・uptimerobot-api-key とネットワークを確かめてください）"
       exit 0
     fi
   fi
   jq -r '
     def icon: {down: "🔴", grace: "⏰", up: "✓"}[.] // " ";
     def ping: if . then sub("\\+00:00$"; "Z") | fromdateiso8601 | strflocaltime("%m/%d %H:%M") else "     -     " end;
-    .[] | "\(.status | icon) \(.status | . + "      " | .[:6])  \(.last_ping | ping)  \(.name)"' "$cache" 2>/dev/null
+    def pad: . + "      " | .[:6];
+    def monitor: {"0": ["paused", " "], "1": ["new", " "], "2": ["up", "✓"], "8": ["down?", "🚫"], "9": ["down", "🚫"]}[.status | tostring] // [.status | tostring, " "];
+    (.[] | select(.source != "uptimerobot") | "\(.status | icon) \(.status | pad)  \(.last_ping | ping)  \(.name)"),
+    ([.[] | select(.source == "uptimerobot")] | if length > 0 then "" else empty end),
+    (.[] | select(.source == "uptimerobot") | monitor as $m | "\($m[1]) \($m[0] | pad)  \(.url)  \(.name)")' "$cache" 2>/dev/null
   exit 0
 fi
 
@@ -79,6 +99,8 @@ if [ "$(age "$cache")" -ge "$stale" ]; then mark="  ❓"; fi
 
 jq -r --arg labels "$labels" --arg mark "$mark" '
   ($labels | split("\n") | map(split(" ") | map(select(. != ""))) | map(select(length >= 2) | {key: .[0], value: .[1]}) | reverse | from_entries) as $map
-  | def short: (.name | split(" ")[0]) as $w | $map[$w] // $w[:3];
-  [(.[] | select(.status == "down") | "🔴 \(short)"), (.[] | select(.status == "grace") | "⏰ \(short)")]
+  | def short($monitor): (.name | split(" ")[0] | if $monitor then split(".")[0] else . end) as $w | $map[$w] // $w[:3];
+  [(.[] | select(.source == "uptimerobot" and (.status == 8 or .status == 9)) | "🚫 \(short(true))"),
+    (.[] | select(.source != "uptimerobot" and .status == "down") | "🔴 \(short(false))"),
+    (.[] | select(.source != "uptimerobot" and .status == "grace") | "⏰ \(short(false))")]
   | "🌐 " + (if length == 0 then "✓" else join("  ") end) + $mark' "$cache" 2>/dev/null
