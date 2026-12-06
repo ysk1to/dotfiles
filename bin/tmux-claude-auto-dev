@@ -1,7 +1,8 @@
 #!/bin/bash
 # claude-auto-dev の状況（claude-auto-dev-status --json）を、tmux のステータスバー（2行目）向けに絵文字と件数で出力する。
-# 例: 🔧 kbi  🏃 #14 12m  🙋 1  🔀 2  │  foo  ✓  │  ⏩ 20:00  🔁 4  ⏳ 1h52m
-#   リポジトリごとに略称と件数を並べる（0件のものは出さない。何もなければ ✓）
+# 例: 🔧 🌱 kbi  🏃 #14 12m  🙋 1  🔀 2  │  🧹 foo  ✓  │  ⏩ 20:00  🔁 4  ⏳ 1h52m
+#   リポジトリごとに段階と略称と件数を並べる（0件のものは出さない。何もなければ ✓）
+#   段階は $CLAUDE_AUTO_DEV_CONFIG_DIR/<名前>.phase の最初の語（なければ開発）: 🌱 開発 / ✨ 改善 / 🧹 保守 / 💤 停止 / ❓ 知らない値
 #   🏃 実行中の回（#Issue・Planner・Researcher・Auditor・Evaluator と経過時間）/ 🙋 判断待ちの Issue / 🔀 開いている PR / 📥 着手できる Issue
 #   🚨 起動の見落とし・gh の失敗・直近の失敗の通知
 #   最後に、全リポジトリで ⚠ 止まっているセルフホストランナー / 🍃 Eco・🚀 Boost ペース配分の段階（Normal は出さない）/
@@ -20,11 +21,13 @@ status="${TMUX_AUTO_DEV_STATUS:-$(dirname "$0")/claude-auto-dev-status}"
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/claude-auto-dev-status.json"
 ttl="${TMUX_AUTO_DEV_TTL:-300}"
 state_dir="${CLAUDE_AUTO_DEV_STATE_DIR:-$HOME/.local/state/claude-auto-dev}"
+config_dir="${CLAUDE_AUTO_DEV_CONFIG_DIR:-$HOME/.config/claude-auto-dev}"
 now="${CLAUDE_AUTO_DEV_NOW:-$(date +%s)}"
 docker="${TMUX_AUTO_DEV_DOCKER:-docker}"
 runners_cache="$(dirname "$cache")/claude-auto-dev-runners"
 
 if [ "$1" = --popup ]; then
+  echo "🌱 開発  ✨ 改善  🧹 保守  💤 停止  ❓ 段階の値がわからない（~/.config/claude-auto-dev/<リポジトリ名>.phase）"
   echo "🏃 実行中の回（#Issue・Planner・Researcher・Auditor・Evaluator と経過時間）  🙋 判断待ちの Issue  🔀 開いている PR  📥 着手できる Issue"
   echo "🚨  起動の見落とし・gh の失敗・直近の失敗の通知"
   echo "⏩ 次の起動  🔁 今日の回数  ⏳ 今日のかかった時間  ※ 全リポジトリの合計"
@@ -104,13 +107,21 @@ fi
 
 [ -f "$cache" ] || { echo "🔧 …"; exit 0; }
 
-jq -r --argjson running "$running" --argjson now "$now" --arg pace "$pace" --arg runners "$runners" \
+# 段階は、claude-auto-dev と同じく .phase の最初の語を読む（なければ develop）。書き換えてすぐ表示に出るよう、毎回読む
+phases='{}'
+for repo_name in $(jq -r '.[].name' "$cache" 2>/dev/null); do
+  p=$(awk 'NF { print $1; exit }' "$config_dir/$repo_name.phase" 2>/dev/null)
+  phases=$(jq -c --arg name "$repo_name" --arg phase "${p:-develop}" '.[$name] = $phase' <<< "$phases")
+done
+
+jq -r --argjson running "$running" --argjson phases "$phases" --argjson now "$now" --arg pace "$pace" --arg runners "$runners" \
   --arg hide "${TMUX_AUTO_DEV_HIDE:-}" '
   def duration: (. / 60 | round) as $m | if $m >= 60 then "\($m / 60 | floor)h\($m % 60 | tostring | if length < 2 then "0" + . else . end)m" else "\($m)m" end;
   def elapsed: (($now - .) / 60 | floor) as $m | if $m >= 60 then "\($m / 60 | floor)h\($m % 60 | tostring | if length < 2 then "0" + . else . end)m" else "\($m)m" end;
   def run: if .mode == "implement" then "#\(.issue)" elif .mode == "plan" then "Planner" elif .mode == "explore" then "Researcher" elif .mode == "review" then "Auditor" elif .mode == "evaluate" then "Evaluator" else .mode end + " \(.started_at | elapsed)";
+  def phase: {develop: "🌱", improve: "✨", maintain: "🧹", stop: "💤"}[.] // "❓";
   def segment:
-    ($running[.name] // null) as $r | .label as $label
+    ($running[.name] // null) as $r | "\($phases[.name] // "develop" | phase) \(.label)" as $label
     | (.schedule.missed_at or .error or any(.notices[]; (.title | test("失敗")) and (.resolved | not))) as $warn
     | [if $r then "🏃 \($r | run)" else empty end,
        (.decisions | length) as $d | if $d > 0 then "🙋 \($d)" else empty end,
