@@ -184,7 +184,9 @@ popup=$("$bin/tmux-claude-auto-dev" --popup)
 assert_eq "ポップアップに凡例を出す" "yes" "$(echo "$popup" | grep -q '🙋 判断待ちの Issue' && echo yes || echo no)"
 assert_eq "凡例に次の起動と今日の回数・かかった時間も出す" "yes" "$(echo "$popup" | grep -q '⏩ 次の起動' && echo "$popup" | grep -q '⏳ 今日のかかった時間' && echo yes || echo no)"
 assert_eq "凡例の実行中の回は、役割の名前で出す" "yes" "$(echo "$popup" | grep -qF '🏃 実行中の回（#Issue・Planner・Researcher・Auditor・Evaluator と経過時間）' && echo yes || echo no)"
-assert_eq "凡例の Eco は、Engineer だけを2時間おきと出す" "yes" "$(echo "$popup" | grep -qF '（Engineer だけを2時間おき）' && echo yes || echo no)"
+assert_eq "凡例の Eco は、Engineer を2時間おきにし、Researcher と Fable の回を休むと出す" "yes" "$(echo "$popup" | grep -qF '（Engineer を2時間おき。Researcher と Fable の回は休む）' && echo yes || echo no)"
+assert_eq "凡例の Eco は、Engineer だけが動くとは出さない（Fable でない Planner・Auditor は動く）" "no" "$(echo "$popup" | grep -qF 'Engineer だけ' && echo yes || echo no)"
+assert_eq "凡例の Boost は、開発の段階だけと出す" "yes" "$(echo "$popup" | grep -qF '（開発の段階だけ。続けて動かす）' && echo yes || echo no)"
 assert_eq "凡例に費用は出さない" "no" "$(echo "$popup" | grep -q '💰' && echo yes || echo no)"
 assert_eq "ポップアップに状況の全文を出す" "yes" "$(echo "$popup" | grep -q '状況の全文' && echo yes || echo no)"
 

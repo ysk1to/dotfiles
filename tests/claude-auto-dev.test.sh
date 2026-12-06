@@ -1203,7 +1203,7 @@ assert_eq "精査の回は Issue を作らない" "0" "$(grep -c '^gh issue crea
 assert_eq "精査の結果のファイルを残さない" "0" "$(find "$(review_dir)" -name '*.md' 2>/dev/null | wc -l | tr -d ' ')"
 assert_eq "精査の回のあと worktree を消す" "1" "$(git -C "$repo" worktree list | wc -l | tr -d ' ')"
 
-# eco のあいだは Fable の回（企画・精査・探索）を休むので、記録が途切れる。それを失敗と取り違えないよう、
+# eco のあいだは、探索と評価、Fable で動かす企画・精査を休むので、記録が途切れる。それを失敗と取り違えないよう、
 # 精査の回に、そのリポジトリの直近の段階の移り変わりを渡す
 setup
 enable_review
@@ -3569,7 +3569,7 @@ set_phase improve
 export CLAUDE_AUTO_DEV_BOOST_RUNS=3 CLAUDE_AUTO_DEV_NOW="$sat"
 usage 0.1 0.3
 run
-assert_eq "改善の段階でも、速めるときは続けて動かす" "3" "$(claude_calls)"
+assert_eq "改善の段階では、速めるときも続けて動かさない（Boost は開発の段階だけ）" "1" "$(claude_calls)"
 
 # 保守（maintain）は、探索しない。企画は1日に1回・着手待ちの目標は3件、実装は2時間おきで、速めない
 setup
@@ -3707,6 +3707,248 @@ echo /somewhere/other-app > "$CLAUDE_AUTO_DEV_STATE_DIR/repos/other-app"
 usage 0.1 0.5
 run
 assert_eq "見通しに、各リポジトリの段階を添える" "yes" "$(events | grep '週の枠' | grep -qF '段階: my-app 保守、other-app 開発' && echo yes || echo no)"
+
+# ---- 速さの段階を、リポジトリの段階と使うモデルに合わせる ----
+# Eco に入る線（目標 +5 ポイント）と戻る線（目標 +2 ポイント）に差を付ける。線が同じだと、短い間隔で行き来するため。
+# 前の段階は、段階の記録（pace/<名前>）から読む。水曜の昼の目標は 51%
+set_pace() { mkdir -p "$CLAUDE_AUTO_DEV_STATE_DIR/pace" && echo "$1" > "$CLAUDE_AUTO_DEV_STATE_DIR/pace/my-app"; }
+started_as() { grep -q "$1 として起動された" "$FAKE_LOG" 2>/dev/null && echo yes || echo no; }
+setup
+set_pace normal
+usage 0.1 0.55
+run
+assert_eq "前が normal で、使用量が目標 +4 なら normal のまま" "normal" "$(pace_of)"
+setup
+set_pace normal
+usage 0.1 0.56
+run
+assert_eq "前が normal で、使用量が目標 +5 なら eco に入る" "eco" "$(pace_of)"
+setup
+usage 0.1 0.55
+run
+assert_eq "前の段階の記録がなく、使用量が目標 +4 なら normal" "normal" "$(pace_of)"
+setup
+usage 0.1 0.56
+run
+assert_eq "前の段階の記録がなく、使用量が目標 +5 なら eco" "eco" "$(pace_of)"
+setup
+set_pace eco
+usage 0.1 0.54
+run
+assert_eq "前が eco で、使用量が目標 +3 なら eco のまま" "eco" "$(pace_of)"
+assert_eq "eco のままなら、できごとに残さない" "0" "$(pace_events)"
+setup
+set_pace eco
+usage 0.1 0.53
+run
+assert_eq "前が eco で、使用量が目標 +2 なら normal に戻る" "normal" "$(pace_of)"
+assert_eq "eco から normal に戻ったら、できごとに残す（目標 +2）" "1" "$(pace_events)"
+setup
+set_pace eco
+export CLAUDE_AUTO_DEV_PACE_BACK=3
+usage 0.1 0.54
+run
+assert_eq "eco から戻る線は設定で変えられる" "normal" "$(pace_of)"
+unset CLAUDE_AUTO_DEV_PACE_BACK
+setup
+set_pace boost
+usage 0.1 0.55
+run
+assert_eq "前が boost なら、eco でないものとして扱う（目標 +4 は normal）" "normal" "$(pace_of)"
+
+# Boost は開発の段階（develop）だけ。改善と保守は、リセット前の24時間も、使用量に応じて eco か normal にする
+# （段階で絞った量と逆向きに、Issue の目標や回数が増えないように）。土曜の昼の目標は 94%
+setup
+set_phase develop
+export CLAUDE_AUTO_DEV_NOW="$sat"
+usage 0.1 0.3
+run
+assert_eq "開発の段階では、リセット前の24時間の段階は boost" "boost" "$(pace_of)"
+setup
+set_phase improve
+export CLAUDE_AUTO_DEV_NOW="$sat"
+usage 0.1 0.3
+run
+assert_eq "改善の段階では、リセット前の24時間も boost にせず、目標より下なら normal" "normal" "$(pace_of)"
+assert_eq "改善の段階のできごとにも、boost ではなく normal と書く" "yes" "$(grep -qE '	my-app	pace	normal（' "$CLAUDE_AUTO_DEV_STATE_DIR/events.tsv" && echo yes || echo no)"
+run
+assert_eq "改善の段階では、リセット前の24時間も1時間に1回しか起動しない" "1" "$(claude_calls)"
+setup
+set_phase improve
+export CLAUDE_AUTO_DEV_NOW="$sat"
+usage 0.1 0.99
+run
+assert_eq "改善の段階では、リセット前の24時間も、目標 +5 以上なら eco" "eco" "$(pace_of)"
+setup
+set_phase improve
+enable_plan
+export FAKE_ISSUES; FAKE_ISSUES=$(ready_issues 10)
+export CLAUDE_AUTO_DEV_NOW="$sat"
+usage 0.1 0.3
+run
+assert_eq "改善の段階では、リセット前の24時間も着手待ちの目標を増やさない" "no" "$(started_as Planner)"
+setup
+set_phase maintain
+export CLAUDE_AUTO_DEV_NOW="$sat"
+usage 0.1 0.3
+run
+assert_eq "保守の段階では、リセット前の24時間も boost にせず、目標より下なら normal" "normal" "$(pace_of)"
+setup
+set_phase maintain
+export CLAUDE_AUTO_DEV_NOW="$sat"
+usage 0.1 0.99
+run
+assert_eq "保守の段階では、リセット前の24時間も、目標 +5 以上なら eco" "eco" "$(pace_of)"
+
+# Planner と Auditor を休む条件は、その回のモデルで分ける。Fable で動かす回（既定）は、eco・Fable の枠が尽きた・
+# 5時間の枠が70%以上・Fable の枠で止まった回の解除前、のどれでも休む。Fable でないモデルで動かす回は、どれでも休まない
+# （休んでも節約にならず、着手できる Issue が切れて Engineer も止まるため）
+setup
+enable_plan
+usage 0.1 0.7
+CLAUDE_AUTO_DEV_PLAN_MODEL=opus run
+assert_eq "Planner が Opus なら、eco でも Planner の回を起動する" "yes" "$(started_as Planner)"
+setup
+enable_plan
+usage 0.1 0.7
+run
+assert_eq "Planner が既定（fable）なら、eco では Planner の回を起動しない" "no" "$(started_as Planner)"
+setup
+enable_plan
+usage 0.1 0.5 1
+CLAUDE_AUTO_DEV_PLAN_MODEL=opus run
+assert_eq "Planner が Opus なら、Fable の枠が 100% でも Planner の回を起動する" "yes" "$(started_as Planner)"
+setup
+enable_plan
+usage 0.1 0.5 1
+run
+assert_eq "Planner が既定（fable）なら、Fable の枠が 100% では Planner の回を起動しない" "no" "$(started_as Planner)"
+setup
+enable_plan
+export CLAUDE_AUTO_DEV_NOW="$wed_night"
+usage 0.75 0.5
+CLAUDE_AUTO_DEV_PLAN_MODEL=opus run
+assert_eq "Planner が Opus なら、5時間の枠が70%以上でも Planner の回を起動する" "yes" "$(started_as Planner)"
+setup
+enable_plan
+export CLAUDE_AUTO_DEV_NOW="$wed_night"
+usage 0.75 0.5
+run
+assert_eq "Planner が既定（fable）なら、5時間の枠が70%以上では Planner の回を起動しない" "no" "$(started_as Planner)"
+setup
+enable_plan
+mkdir -p "$CLAUDE_AUTO_DEV_STATE_DIR"
+echo $((wed + 3600)) > "$CLAUDE_AUTO_DEV_STATE_DIR/fable-limit"
+usage 0.1 0.5
+CLAUDE_AUTO_DEV_PLAN_MODEL=opus run
+assert_eq "Planner が Opus なら、Fable の枠で止まった回の解除前でも Planner の回を起動する" "yes" "$(started_as Planner)"
+setup
+enable_plan
+mkdir -p "$CLAUDE_AUTO_DEV_STATE_DIR"
+echo $((wed + 3600)) > "$CLAUDE_AUTO_DEV_STATE_DIR/fable-limit"
+usage 0.1 0.5
+run
+assert_eq "Planner が既定（fable）なら、Fable の枠で止まった回の解除前は Planner の回を起動しない" "no" "$(started_as Planner)"
+# Fable かどうかは、値が fable か、claude-fable- で始まるかで見る
+setup
+enable_plan
+usage 0.1 0.7
+CLAUDE_AUTO_DEV_PLAN_MODEL=claude-fable-5 run
+assert_eq "Planner のモデルが claude-fable- で始まるなら、Fable として eco では休む" "no" "$(started_as Planner)"
+setup
+enable_plan
+usage 0.1 0.7
+CLAUDE_AUTO_DEV_PLAN_MODEL=claude-opus-4-8 run
+assert_eq "Planner のモデルが Fable でない正式な名前なら、eco でも Planner の回を起動する" "yes" "$(started_as Planner)"
+
+setup
+enable_review
+usage 0.1 0.7
+FAKE_ALL_ISSUES="$planned" CLAUDE_AUTO_DEV_REVIEW_MODEL=opus run
+assert_eq "Auditor が Opus なら、eco でも Auditor の回を起動する" "yes" "$(started_as Auditor)"
+setup
+enable_review
+usage 0.1 0.7
+FAKE_ALL_ISSUES="$planned" run
+assert_eq "Auditor が既定（fable）なら、eco では Auditor の回を起動しない" "no" "$(started_as Auditor)"
+setup
+enable_review
+usage 0.1 0.5 1
+FAKE_ALL_ISSUES="$planned" CLAUDE_AUTO_DEV_REVIEW_MODEL=opus run
+assert_eq "Auditor が Opus なら、Fable の枠が 100% でも Auditor の回を起動する" "yes" "$(started_as Auditor)"
+setup
+enable_review
+usage 0.1 0.5 1
+FAKE_ALL_ISSUES="$planned" run
+assert_eq "Auditor が既定（fable）なら、Fable の枠が 100% では Auditor の回を起動しない" "no" "$(started_as Auditor)"
+setup
+enable_review
+export CLAUDE_AUTO_DEV_NOW="$wed_night"
+usage 0.75 0.5
+FAKE_ALL_ISSUES="$planned" CLAUDE_AUTO_DEV_REVIEW_MODEL=opus run
+assert_eq "Auditor が Opus なら、5時間の枠が70%以上でも Auditor の回を起動する" "yes" "$(started_as Auditor)"
+setup
+enable_review
+export CLAUDE_AUTO_DEV_NOW="$wed_night"
+usage 0.75 0.5
+FAKE_ALL_ISSUES="$planned" run
+assert_eq "Auditor が既定（fable）なら、5時間の枠が70%以上では Auditor の回を起動しない" "no" "$(started_as Auditor)"
+setup
+enable_review
+mkdir -p "$CLAUDE_AUTO_DEV_STATE_DIR"
+echo $((wed + 3600)) > "$CLAUDE_AUTO_DEV_STATE_DIR/fable-limit"
+usage 0.1 0.5
+FAKE_ALL_ISSUES="$planned" CLAUDE_AUTO_DEV_REVIEW_MODEL=opus run
+assert_eq "Auditor が Opus なら、Fable の枠で止まった回の解除前でも Auditor の回を起動する" "yes" "$(started_as Auditor)"
+setup
+enable_review
+mkdir -p "$CLAUDE_AUTO_DEV_STATE_DIR"
+echo $((wed + 3600)) > "$CLAUDE_AUTO_DEV_STATE_DIR/fable-limit"
+usage 0.1 0.5
+FAKE_ALL_ISSUES="$planned" run
+assert_eq "Auditor が既定（fable）なら、Fable の枠で止まった回の解除前は Auditor の回を起動しない" "no" "$(started_as Auditor)"
+
+# Researcher と Evaluator の条件は変えない。Planner と Auditor が Opus でも、eco では休む
+setup
+enable_explore
+usage 0.1 0.7
+CLAUDE_AUTO_DEV_PLAN_MODEL=opus CLAUDE_AUTO_DEV_REVIEW_MODEL=opus run
+assert_eq "eco では、Researcher の回を起動しない" "no" "$(explored)"
+assert_eq "eco で Researcher を休んだ回は、Engineer の回にする" "yes" "$(last_prompt | grep -q 'Issue #[0-9]* を進める' && echo yes || echo no)"
+setup
+enable_explore
+usage 0.1 0.7
+CLAUDE_AUTO_DEV_EXPLORE_MODEL=opus run
+assert_eq "Researcher のモデルが Fable でなくても、eco では Researcher の回を起動しない" "no" "$(explored)"
+setup
+enable_evaluate
+usage 0.1 0.7
+CLAUDE_AUTO_DEV_EVALUATE_MODEL=opus run_evaluate
+assert_eq "Evaluator のモデルが Fable でなくても、eco では Evaluator の回を起動しない" "no" "$(started_as Evaluator)"
+# Fable でない Planner の回も、eco のあいだは Engineer と同じ間隔（2時間おき）の中で動く
+setup
+enable_plan
+usage 0.1 0.7
+export CLAUDE_AUTO_DEV_PLAN_MODEL=opus
+mkdir -p "$(dirname "$(pace_last)")"
+echo $(($(date +%s) - 3400)) > "$(pace_last)"
+run
+assert_eq "Planner が Opus でも、eco では前の起動から1時間では起動しない" "0" "$(claude_calls)"
+echo $(($(date +%s) - 7000)) > "$(pace_last)"
+run
+assert_eq "Planner が Opus なら、eco でも2時間たてば Planner の回を起動する" "yes" "$(started_as Planner)"
+unset CLAUDE_AUTO_DEV_PLAN_MODEL
+
+# Auditor の回に渡す速さの段階の説明は、休む回をモデルで分けて書く
+setup
+enable_review
+usage 0.1 0.5
+FAKE_ALL_ISSUES="$planned" CLAUDE_AUTO_DEV_REVIEW_MODEL=opus run
+input="$CLAUDE_AUTO_DEV_STATE_DIR/review-input/my-app.md"
+assert_eq "Auditor の回に、eco で休むのは Researcher・Evaluator と Fable で動かす回だと伝える" "yes" "$(grep -q 'eco のあいだは.*Researcher.*Fable で動かす' "$input" && echo yes || echo no)"
+assert_eq "Auditor の回に、Fable でない Planner・Auditor は eco でも動くと伝える" "yes" "$(grep -q 'Fable でないモデルで動かす Planner・Auditor は、eco でも動く' "$input" && echo yes || echo no)"
+assert_eq "Auditor の回に、Planner と Auditor のいまのモデルを伝える" "yes" "$(grep -qF 'Planner は fable、Auditor は opus' "$input" && echo yes || echo no)"
+assert_eq "Auditor の回に、Planner と Auditor をどちらも休むとは伝えない" "no" "$(grep -qF 'Fable の回（Planner・Auditor・Researcher）を休み' "$input" && echo yes || echo no)"
 
 # CI（PR の自動レビューの Lint・テスト）で落ちた auto-dev の PR は、失敗したログの末尾を付けて Engineer に1回だけ直させる。
 # 落ちたかは、PR の checks ではなく、最後の自動レビューのコメントで見る（テストのステップは continue-on-error なので、checks は通って見える）
