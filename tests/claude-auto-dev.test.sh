@@ -37,6 +37,9 @@ setup() {
   export CLAUDE_AUTO_DEV_SKILLS_DIR="$tmp/skills"
   # 使用率の API は呼ばない（取れなかったときと同じ）。api_usage で値を返すようにする
   export CLAUDE_AUTO_DEV_USAGE_REFRESH=false
+  # ほかの回を確かめる間隔（軽い確かめ）は 0 にし、今までのテストのとおり、起動のたびにほかの回を確かめる。
+  # 間隔を確かめるテストは、roles_checked で 55 分にする
+  export CLAUDE_AUTO_DEV_ROLES_CHECK_INTERVAL=0
   export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
   export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
   git init -q --bare -b main "$tmp/origin.git"
@@ -183,12 +186,18 @@ EOF
   # 見張りの sleep は claude と同時に動くので、claude の記録（FAKE_LOG）とは別に残す
   export FAKE_SLEEP_LOG="$tmp/sleep.log"
   printf '#!/bin/bash\necho "sleep $1" >> "$FAKE_SLEEP_LOG"\nexec /bin/sleep "$@"\n' > "$tmp/bin/sleep"
+  # gh の呼び出しは、すべて FAKE_GH_CALLS に1行ずつ残す（軽い確かめの回が、何回 gh を呼んだかを数えるため）。
+  # ラベルを絞らない開いた Issue の一覧（軽い確かめ）には、FAKE_ISSUES・FAKE_STALE（auto-in-progress を付ける）・FAKE_BLOCKED を合わせて返す
+  export FAKE_GH_CALLS="$tmp/gh-calls.log"
   cat > "$tmp/bin/gh" <<'EOF'
 #!/bin/bash
+echo "gh $*" >> "$FAKE_GH_CALLS"
 [ -z "$FAKE_GH_FAIL" ] || exit 1
 case "$1 $2" in
   "issue list") echo "gh issue list $*" >> "$FAKE_LOG"
     case "$*" in *auto-in-progress*) echo "$FAKE_STALE" ;; *auto-blocked*) echo "$FAKE_BLOCKED" ;;
+    *"--json number,labels,body"*) jq -cn --argjson r "$FAKE_ISSUES" --argjson s "$FAKE_STALE" --argjson b "$FAKE_BLOCKED" \
+      '$r + ($s | map(. + {labels: ((.labels // []) + [{name: "auto-in-progress"}])})) + $b' ;;
     *"--label needs-decision"*) echo "gh pwd=$PWD $*" >> "$FAKE_LOG"; echo "${FAKE_DECISION_ISSUES:-[]}" ;; *"--state all"*)
     if [ -n "$FAKE_ALL_ISSUES_AFTER" ] && grep -q '^gh issue create' "$FAKE_LOG" 2>/dev/null; then echo "$FAKE_ALL_ISSUES_AFTER"; else echo "$FAKE_ALL_ISSUES"; fi ;; *) echo "$FAKE_ISSUES" ;; esac ;;
   "issue create") printf 'gh issue create arg=%s\n' "$@" >> "$FAKE_LOG"; sed 's/^/gh issue create body=/' >> "$FAKE_LOG"
@@ -5015,5 +5024,197 @@ enable_llm
 echo "extract_lock=$tmp/extract/.lock" >> "$CLAUDE_AUTO_DEV_CONFIG_DIR/engineer-llm"
 run
 assert_eq "抽出のロックがなければ、LLM機の回を起動する" "test-local-model" "$(args_after --model)"
+
+
+# ---- 起動のはじめの軽い確かめ ----
+# launchd の間隔を短く（5分）しても重くならないよう、起動のはじめに、着手できる Issue があるかと、ほかの回を確かめる時刻かだけを
+# 少ない gh の呼び出し（開いた Issue の一覧と、開いた自動開発の PR の一覧）で確かめる。何もなければ、GitHub にそれ以上問い合わせず、
+# できごともログも残さずに終わる。ほかの回（Planner・Auditor・Researcher・Evaluator・Tutor）を確かめるのは、
+# 前に確かめてから決まった間隔（既定 55 分）がたったときだけ
+gh_calls() { cat "$FAKE_GH_CALLS" 2>/dev/null | grep -c .; }
+roles_checked() { export CLAUDE_AUTO_DEV_ROLES_CHECK_INTERVAL=3300; mkdir -p "$CLAUDE_AUTO_DEV_STATE_DIR/roles-checked" && echo $(($(date +%s) - $1)) > "$CLAUDE_AUTO_DEV_STATE_DIR/roles-checked/my-app"; }
+two_prs='[{"number":5,"title":"a","body":"","headRefName":"auto-5-a","headRefOid":"aaa","labels":[{"name":"auto-dev"}],"comments":[]},{"number":6,"title":"b","body":"","headRefName":"auto-6-b","headRefOid":"bbb","labels":[{"name":"auto-dev"}],"comments":[]}]'
+log_files() { find "$CLAUDE_AUTO_DEV_STATE_DIR/logs" -name '*.log' 2>/dev/null | grep -c .; }
+
+# 着手できる Issue がなく、ほかの回を確かめる時刻でもなければ、gh は軽い確かめの2回だけで、Claude を起動しない
+setup
+roles_checked 600
+FAKE_ISSUES='[]' run
+label="着手できる Issue がなく、ほかの回を確かめる時刻でもない起動"
+assert_eq "${label}、Claude を起動しない" "0" "$(claude_calls)"
+assert_eq "${label}、gh は軽い確かめの2回だけ呼ぶ" "2" "$(gh_calls)"
+assert_eq "${label}、できごとを残さない" "no" "$([ -s "$CLAUDE_AUTO_DEV_STATE_DIR/events.tsv" ] && echo yes || echo no)"
+assert_eq "${label}、ログを残さない" "0" "$(log_files)"
+
+# ほかの回を確かめる時刻（前に確かめてから 55 分）なら、着手できる Issue がなくても、今までどおり確かめる
+setup
+roles_checked 3400
+enable_plan
+FAKE_ISSUES='[]' run
+assert_eq "ほかの回を確かめる時刻なら、着手できる Issue がなくても Planner を起動する" "fable" "$(args_after --model)"
+setup
+FAKE_ISSUES='[]' run
+assert_eq "ほかの回を確かめた記録がなければ、確かめて時刻を残す" "yes" "$([ -s "$CLAUDE_AUTO_DEV_STATE_DIR/roles-checked/my-app" ] && echo yes || echo no)"
+
+# 着手できる Issue があれば、ほかの回を確かめる時刻でなくても Engineer の回を起動する
+setup
+roles_checked 600
+run
+assert_eq "着手できる Issue があれば、ほかの回を確かめる時刻でなくても起動する" "1" "$(claude_calls)"
+
+# 判断待ち・作業中の auto-ready は、着手できる Issue に数えない
+setup
+roles_checked 600
+FAKE_ISSUES='[{"number":1,"labels":[{"name":"auto-ready"},{"name":"needs-decision"}]},{"number":2,"labels":[{"name":"auto-ready"},{"name":"in-progress"}]}]' run
+assert_eq "判断待ち・作業中の auto-ready しかなければ、軽い確かめで終わる" "2" "$(gh_calls)"
+
+# 開いている自動開発の PR が上限（既定2件）以上なら、着手できる Issue があっても軽い確かめで終わる
+setup
+roles_checked 600
+FAKE_CI_PRS="$two_prs" FAKE_PRS="$two_prs" run
+label="開いている自動開発の PR が2件ある起動"
+assert_eq "${label}、Claude を起動しない" "0" "$(claude_calls)"
+assert_eq "${label}、gh は軽い確かめの2回だけ呼ぶ" "2" "$(gh_calls)"
+
+# PR の上限は CLAUDE_AUTO_DEV_PR_MAX で変えられる
+setup
+roles_checked 600
+CLAUDE_AUTO_DEV_PR_MAX=3 FAKE_CI_PRS="$two_prs" FAKE_PRS="$two_prs" run
+assert_eq "PR の上限を3件にすれば、開いている PR が2件でも Engineer の回を起動する" "1" "$(claude_calls)"
+setup
+CLAUDE_AUTO_DEV_PR_MAX=1 FAKE_PRS='[{"number":5}]' run
+assert_eq "PR の上限を1件にすれば、開いている PR が1件で着手しない" "0" "$(claude_calls)"
+
+# LLM機の Engineer の回も、開いている自動開発の PR が上限以上なら着手しない
+setup
+enable_llm
+FAKE_PRS="$two_prs" run
+assert_eq "LLM機の Engineer の回も、開いている自動開発の PR が2件なら着手しない" "0" "$(claude_calls)"
+
+# 前の回が途中で止まった Issue（auto-in-progress）があれば、軽い確かめで終わらずに判断待ちにする
+setup
+roles_checked 600
+FAKE_ISSUES='[]' FAKE_STALE='[{"number":7}]' run
+assert_eq "途中で止まった Issue があれば、軽い確かめで終わらずに判断待ちにする" "yes" \
+  "$(issue_edits | grep -q '7 --remove-label auto-in-progress --add-label needs-decision' && echo yes || echo no)"
+
+# 前提の Issue がすべて閉じた auto-blocked があれば、軽い確かめで終わらずに着手できるようにする。前提が開いていれば終わる
+setup
+roles_checked 600
+FAKE_ISSUES='[]' FAKE_BLOCKED='[{"number":5,"body":"前提の Issue: #3","labels":[{"name":"auto-blocked"}]}]' \
+  FAKE_ALL_ISSUES='[{"number":3,"state":"CLOSED","stateReason":"COMPLETED"}]' run
+assert_eq "前提が閉じた auto-blocked があれば、軽い確かめで終わらずに着手できるようにする" "yes" \
+  "$(issue_edits | grep -q '5 --remove-label auto-blocked --add-label auto-ready' && echo yes || echo no)"
+setup
+roles_checked 600
+FAKE_ISSUES='[{"number":3,"labels":[]}]' FAKE_BLOCKED='[{"number":5,"body":"前提の Issue: #3","labels":[{"name":"auto-blocked"}]}]' run
+assert_eq "前提が開いたままの auto-blocked しかなければ、軽い確かめで終わる" "2" "$(gh_calls)"
+setup
+roles_checked 600
+FAKE_ISSUES='[]' FAKE_BLOCKED='[{"number":5,"body":"本文だけ","labels":[{"name":"auto-blocked"}]}]' run
+assert_eq "前提の行のない auto-blocked があれば、軽い確かめで終わらずに判断待ちにする" "yes" \
+  "$(issue_edits | grep -q '5 --remove-label auto-blocked --add-label needs-decision' && echo yes || echo no)"
+
+# CI で落ちた自動開発の PR があれば、軽い確かめで終わらずに CI の直しの回を起動する
+setup
+roles_checked 600
+ci_sha=$(ci_branch_push)
+FAKE_ISSUES='[]' FAKE_CI_PRS=$(ci_pr "$ci_sha" "$ci_failed_reason") FAKE_RUN_LOG="$ci_run_log" FAKE_CLAUDE_BRANCH=auto-7-feature \
+  FAKE_CLAUDE_COMMIT=1 FAKE_DECISION_TEXT= FAKE_PR_TEXT='直した' run
+assert_eq "CI で落ちた自動開発の PR があれば、軽い確かめで終わらずに直させる" "1" "$(claude_calls)"
+
+# gh が失敗したら、軽い確かめで黙って終わらず、今までどおり知らせる
+setup
+roles_checked 600
+FAKE_GH_FAIL=1 run
+assert_eq "軽い確かめで gh が失敗したら、今までどおり知らせる" "yes" "$(grep -q '^osascript.*gh で Issue を取得できません' "$FAKE_LOG" && echo yes || echo no)"
+
+# 手で動かす全体の回は、軽い確かめをしない
+setup
+roles_checked 600
+enable_review
+FAKE_ISSUES='[]' FAKE_MERGED_PRS='[{"number":9,"title":"直した","mergedAt":"2026-11-17T00:00:00Z"}]' CLAUDE_AUTO_DEV_SWEEP_ONCE=1 run
+assert_eq "手で動かす全体の回は、軽い確かめで終わらない" "1" "$(claude_calls)"
+
+# ---- LLM機の Engineer の回には、起動の間隔の関門をかけない ----
+# Claude の回（Planner・Auditor・Researcher と Opus の Engineer）は、前に Claude を起動してから間隔（Normal 55 分・Eco と保守 1 時間 55 分）が
+# たつまで起動しない。LLM機の Engineer の回は、間隔がたっていなくても、ロックが取れ、PR が上限より少なければ起動する
+recent_launch() { mkdir -p "$(dirname "$(pace_last)")" && echo $(($(date +%s) - 600)) > "$(pace_last)"; }
+
+# 間隔がたっていないとき、Planner・Auditor・Researcher の回は起動しない
+setup
+enable_plan
+usage 0.1 0.5
+recent_launch
+FAKE_ISSUES='[]' run
+assert_eq "前の起動から間隔がたっていなければ、Planner の回は起動しない" "0" "$(claude_calls)"
+setup
+enable_review
+usage 0.1 0.5
+recent_launch
+FAKE_ISSUES='[]' FAKE_ALL_ISSUES="$planned" run
+assert_eq "前の起動から間隔がたっていなければ、Auditor の回は起動しない" "0" "$(claude_calls)"
+setup
+enable_explore
+usage 0.1 0.5
+recent_launch
+FAKE_ISSUES='[]' run
+assert_eq "前の起動から間隔がたっていなければ、Researcher の回は起動しない" "0" "$(claude_calls)"
+
+# 間隔がたっていなくても、着手できる Issue があり LLM機のロックが取れれば、Planner の代わりに LLM機の Engineer の回を起動する
+setup
+enable_llm
+enable_plan
+usage 0.1 0.5
+recent_launch
+run
+label="前の起動から10分で、Planner の回にもなりうる起動"
+assert_eq "${label}、LLM機の Engineer の回を起動する" "test-local-model" "$(args_after --model)"
+assert_eq "${label}、Planner の回は起動しない" "no" "$(events | grep -q 'start	Planner' && echo yes || echo no)"
+assert_eq "${label}、起動の時刻（pace-last）を進めない" "yes" "$([ "$(cat "$(pace_last)")" -lt $(($(date +%s) - 500)) ] && echo yes || echo no)"
+setup
+enable_llm
+enable_review
+usage 0.1 0.5
+recent_launch
+FAKE_ALL_ISSUES="$planned" run
+assert_eq "前の起動から10分なら、Auditor の代わりに LLM機の Engineer の回を起動する" "test-local-model" "$(args_after --model)"
+setup
+enable_llm
+enable_explore
+usage 0.1 0.5
+recent_launch
+run
+assert_eq "前の起動から10分なら、Researcher の代わりに LLM機の Engineer の回を起動する" "test-local-model" "$(args_after --model)"
+
+# 使用量の上限の解除待ち・平日の日中の5時間の枠でも、Planner の代わりに LLM機の Engineer の回を起動する
+setup
+enable_llm
+enable_plan
+mkdir -p "$CLAUDE_AUTO_DEV_STATE_DIR" && echo $(($(date +%s) + 3600)) > "$CLAUDE_AUTO_DEV_STATE_DIR/usage-limit"
+run
+assert_eq "使用量の上限の解除を待つ間は、Planner の代わりに LLM機の Engineer の回を起動する" "test-local-model" "$(args_after --model)"
+setup
+enable_llm
+enable_plan
+usage 0.8 0.5
+run
+assert_eq "平日の日中に5時間の枠が残り少なければ、Planner の代わりに LLM機の Engineer の回を起動する" "test-local-model" "$(args_after --model)"
+
+# 保守の段階の2時間おきの間隔も、LLM機の Engineer の回にはかけない。Opus に戻した回には今までどおりかける
+setup
+set_phase maintain
+enable_llm
+usage 0.1 0.5
+recent_launch
+run
+assert_eq "保守の段階でも、LLM機の Engineer の回は前の起動から10分で起動する" "test-local-model" "$(args_after --model)"
+setup
+set_phase maintain
+enable_llm
+usage 0.1 0.5
+recent_launch
+FAKE_LLM_DOWN=1 run
+assert_eq "保守の段階で Opus に戻した回は、前の起動から10分なら起動しない" "0" "$(claude_calls)"
 
 [ "$failures" -eq 0 ] || exit 1
