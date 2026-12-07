@@ -5160,6 +5160,28 @@ enable_llm
 FAKE_PRS="$two_prs" run
 assert_eq "LLM機の Engineer の回も、開いている自動開発の PR が2件なら着手しない" "0" "$(claude_calls)"
 
+# PR の上限で見送ったことは、上限に当たり始めた最初の起動だけ、できごとに残す（claude-bot-stats が数える）。
+# 5分おきの起動で同じできごとが並ばないよう、上限より少なくなるまでは残さない
+pr_limit_events() { cat "$CLAUDE_AUTO_DEV_STATE_DIR/events.tsv" 2>/dev/null | grep -c '	my-app	notice	開いている自動開発の PR が上限（[0-9]* 件）に当たったので、Engineer の回を見送る$'; }
+setup
+roles_checked 600
+FAKE_CI_PRS="$two_prs" FAKE_PRS="$two_prs" run
+assert_eq "軽い確かめで PR の上限に当たったら、できごとに残す" "1" "$(pr_limit_events)"
+FAKE_CI_PRS="$two_prs" FAKE_PRS="$two_prs" run
+assert_eq "上限に当たったままの次の起動では、できごとを重ねない" "1" "$(pr_limit_events)"
+assert_eq "PR の上限で見送った起動は、ログを残さない" "0" "$(log_files)"
+FAKE_CI_PRS='[]' FAKE_PRS='[]' FAKE_ISSUES='[]' run
+FAKE_CI_PRS="$two_prs" FAKE_PRS="$two_prs" run
+assert_eq "上限より少なくなったあとにまた当たれば、もう一度残す" "2" "$(pr_limit_events)"
+setup
+FAKE_PRS="$two_prs" run
+FAKE_PRS="$two_prs" run
+assert_eq "軽い確かめを通ったあとの PR の上限でも、最初の起動だけできごとに残す" "1" "$(pr_limit_events)"
+setup
+roles_checked 600
+FAKE_CI_PRS="$two_prs" FAKE_PRS="$two_prs" FAKE_ISSUES='[]' run
+assert_eq "着手できる Issue がなければ、PR が上限でも見送りとして残さない" "0" "$(pr_limit_events)"
+
 # 前の回が途中で止まった Issue（auto-in-progress）があれば、軽い確かめで終わらずに判断待ちにする
 setup
 roles_checked 600

@@ -1,7 +1,9 @@
 #!/bin/bash
 # Bot とスキルの働きぶりを、直近の期間について集計する。Evaluator（evaluator スキル）が評価の材料に使う。
-# 使い方: claude-bot-stats [--days N] [--json]
+# 使い方: claude-bot-stats [--days N] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--json]
 #   --days: 何日分を数えるか（既定 7）。--json: JSON で出す（既定はテキスト）
+#   --since・--until: 数える期間の始まりと終わりの日付（この Mac のタイムゾーン。--until の日を含む）。
+#     --since があれば --days より優先する。--until がなければ今まで。替える前と後のように、期間を決めて比べるときに使う
 # 数えるもの（件数だけを出し、会話や Issue の中身は出さない）:
 #   bots:     自動開発の回。events.tsv の着手（start）の内容から役割を決め、次の着手までの PR・Issue・判断待ち・失敗をその回のものとして数える
 #             （Engineer #N・Planner・Auditor・Researcher（…）・Evaluator・Tutor（…）。前の文言の #N に着手・企画・精査・探索（…）も読む）
@@ -9,6 +11,17 @@
 #             fail_reasons: 失敗の理由ごとの数（本文から先頭の「#N: 」を除き、最初の「。」より前を取る）
 #             Researcher の ideas・adopted: お知らせ「Researcher（…）: 案 N 件、採用 M 件」（前の文言は「探索（…）: …」）の N と M の合計
 #             rebuilds・rebuild_tokens: プロンプトキャッシュが切れて文脈を作り直した回数とトークン数（できごと「作り直し N 回、T トークン」の合計）
+#             Engineer の models: 回をモデルで分けたもの。モデルは着手の「Engineer #N（qwen）」のかっこの中で、ない前の文言の回は opus とする
+#               （替える前は Opus だけのため）。runs・pr・decision・fail と、
+#               median_minutes: 1回の時間の中央値（分）。着手から、その回の PR・判断待ち・失敗までの終わり（end）の時間の合計
+#                 （中国語の直しの回は同じ回に含め、あとの CI の直しの回は含めない）。時間がなければ null
+#               needs_check・needs_check_by_rule・needs_check_by_review: その回の PR（できごとの pr の番号）のうち、要確認になった数（分け方は reviewer と同じ。gh が失敗したら null）
+#               ci_fixed: その回の PR のうち、CI の直しの回になった数（お知らせ「PR #N: CI の失敗を直させる」）
+#               chinese_fix: 中国語の混ざりで直しの回になった数（お知らせ「#N: PR に中国語が混ざっていた」）
+#               fallback: LLM機に届かないなどで Opus に戻した回の数（お知らせ「…ので、Engineer の回を opus で動かす」）
+#             Engineer の skips: 見送った起動の数。llm_lock（ほかの LLM機の回が動いていた）・llm_busy（ほかの処理が LLM機を使う時間帯か、使っていた）は、
+#               ログ（logs/<リポジトリ>-<日時>.log）の「LLM機の Engineer の回を見送ります」の行から、起動の日時で数える。
+#               pr_limit は、開いている自動開発の PR が上限に当たり始めた回数（できごとは当たり始めた最初の起動にだけ残るので、起動の数ではない）
 #   reviewer: 期間内に作られた PR を、ワークフローがマージしたか・自動レビューのコメントがあるかで、自動マージ・要確認・レビュー前に分ける。gh が失敗したリポジトリは null
 #             要確認は、最後の自動レビューのコメントの理由（「確認をお願いします」より前の「- 」の行）がすべて決まり
 #             （「ファイルを変更しています」か「no-auto-merge」を含む）なら needs_check_by_rule、それ以外は needs_check_by_review に分ける
@@ -30,30 +43,99 @@ projects_dir="${CLAUDE_PROJECTS_DIR:-$HOME/.claude/projects}"
 now="${CLAUDE_AUTO_DEV_NOW:-$(date +%s)}"
 days=7
 json=
+since_date=
+until_date=
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --days) days="$2"; shift 2 ;;
+    --since) since_date="$2"; shift 2 ;;
+    --until) until_date="$2"; shift 2 ;;
     --json) json=1; shift ;;
-    *) echo "使い方: claude-bot-stats [--days N] [--json]" >&2; exit 2 ;;
+    *) echo "使い方: claude-bot-stats [--days N] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--json]" >&2; exit 2 ;;
   esac
 done
 case "$days" in ''|*[!0-9]*) echo "--days には日数を指定してください" >&2; exit 2 ;; esac
-since=$((now - days * 86400))
+# 日付（YYYY-MM-DD）の、この Mac のタイムゾーンの 0 時の時刻（秒）。$2 に「+1d」を渡すと次の日の 0 時
+day_start() {
+  [[ $1 =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || return 1
+  date -j ${2:+-v"$2"} -f '%Y-%m-%d %H:%M:%S' "$1 00:00:00" +%s 2>/dev/null
+}
+until="$now"
+if [ -n "$until_date" ]; then
+  until=$(day_start "$until_date" +1d) || { echo "--until には日付（YYYY-MM-DD）を指定してください" >&2; exit 2; }
+fi
+if [ -n "$since_date" ]; then
+  since=$(day_start "$since_date") || { echo "--since には日付（YYYY-MM-DD）を指定してください" >&2; exit 2; }
+else
+  since=$((until - days * 86400))
+fi
+# テキストの1行目。期間を日付で指定したら、始まりと終わりの日付を出す
+if [ -n "$since_date$until_date" ]; then
+  header="$(date -r "$since" +%Y-%m-%d)〜$(date -r "$((until - 1))" +%Y-%m-%d)"
+else
+  header="直近 $days 日"
+fi
 
 # 自動開発の回。リポジトリごとに、直前の着手の役割に数える
 bots_json() {
   [ -f "$state_dir/events.tsv" ] || { echo '{}'; return; }
-  awk -F'\t' -v since="$since" '
-    $1 < since { next }
+  awk -F'\t' -v since="$since" -v until="$until" '
+    # Engineer の回の時間を、その回の結果（PR・判断待ち・失敗）か次の着手で締めて出す
+    function close_run(r) {
+      if (open[r] && has_dur[r]) printf "D\t%s\t%s\t%d\n", r, model[r], dur[r]
+      open[r] = 0
+    }
+    $1 < since || $1 >= until { next }
     $3 == "start" {
+      close_run($2)
       role = ($4 ~ /^(Engineer #[0-9]+|#[0-9]+ に着手)/) ? "Engineer" : ($4 ~ /^(Planner|企画)/) ? "Planner" \
         : ($4 ~ /^Auditor（全体の回）/) ? "Sweep" : ($4 ~ /^(Auditor|精査)/) ? "Auditor" : ($4 ~ /^(Researcher|探索)/) ? "Researcher" : ($4 ~ /^Evaluator/) ? "Evaluator" \
         : ($4 ~ /^Tutor/) ? "Tutor" : ""
       current[$2] = role
       if (role != "") runs[$2 SUBSEP role]++
+      if (role == "Engineer") {
+        # 「Engineer #N（qwen）」のかっこの中がモデル。ない前の文言の回は opus
+        m = $4
+        i = index(m, "（")
+        if (i > 0) { m = substr(m, i + length("（")); sub(/）$/, "", m) } else m = "opus"
+        model[$2] = m
+        mruns[$2 SUBSEP m]++
+        open[$2] = 1
+        has_dur[$2] = 0
+        dur[$2] = 0
+      }
       next
     }
+    current[$2] == "Engineer" && $3 == "end" && open[$2] && $4 ~ /ターン、([0-9]+h)?[0-9]+m$/ {
+      t = $4
+      sub(/^.*、/, "", t)
+      h = 0
+      if (t ~ /h/) { h = t; sub(/h.*$/, "", h); sub(/^[0-9]+h/, "", t) }
+      sub(/m$/, "", t)
+      dur[$2] += h * 60 + t
+      has_dur[$2] = 1
+    }
+    current[$2] == "Engineer" && ($3 == "pr" || $3 == "decision" || $3 == "fail") {
+      mcount[$2 SUBSEP model[$2] SUBSEP $3]++
+      if ($3 == "pr" && $4 ~ /^#[0-9]+ /) {
+        n = $4
+        sub(/^#/, "", n)
+        sub(/ .*$/, "", n)
+        prs[++npr] = $2 SUBSEP model[$2] SUBSEP n
+      }
+      close_run($2)
+    }
+    current[$2] == "Engineer" && $3 == "notice" && $4 ~ /^#[0-9]+: PR に中国語が混ざっていた/ { chinese[$2 SUBSEP model[$2]]++ }
+    current[$2] == "Engineer" && $3 == "notice" && $4 ~ /ので、Engineer の回を .* で動かす$/ { fallback[$2 SUBSEP model[$2]]++ }
+    # CI の直しの回は着手を残さないので、どの回のあとでも、PR の番号で覚える
+    $3 == "notice" && $4 ~ /^PR #[0-9]+: CI の失敗を直させる/ {
+      n = $4
+      sub(/^PR #/, "", n)
+      sub(/:.*$/, "", n)
+      ci[$2 SUBSEP n] = 1
+    }
+    $3 == "notice" && $4 ~ /^開いている自動開発の PR が上限（[0-9]+ 件）に当たったので、Engineer の回を見送る$/ { pr_limit[$2]++ }
     ($3 == "pr" || $3 == "issue" || $3 == "decision" || $3 == "fail") && current[$2] != "" { count[$2 SUBSEP current[$2] SUBSEP $3]++ }
     $3 == "fail" && current[$2] != "" {
       reason = $4
@@ -79,6 +161,18 @@ bots_json() {
       adopted[$2] += m + 0
     }
     END {
+      for (r in open) close_run(r)
+      for (i = 1; i <= npr; i++) {
+        split(prs[i], p, SUBSEP)
+        printf "P\t%s\t%s\t%s\n", p[1], p[2], p[3]
+        if ((p[1] SUBSEP p[3]) in ci) ci_fixed[p[1] SUBSEP p[2]]++
+      }
+      for (k in mruns) {
+        split(k, p, SUBSEP)
+        printf "M\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n", p[1], p[2], mruns[k], mcount[k SUBSEP "pr"], mcount[k SUBSEP "decision"],
+          mcount[k SUBSEP "fail"], chinese[k], fallback[k], ci_fixed[k]
+      }
+      for (r in pr_limit) printf "S\t%s\t%d\n", r, pr_limit[r]
       for (k in runs) {
         split(k, p, SUBSEP)
         printf "R\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n", p[1], p[2], runs[k], count[k SUBSEP "pr"], count[k SUBSEP "issue"], count[k SUBSEP "decision"], count[k SUBSEP "fail"], ideas[p[1]], adopted[p[1]], rebuilds[k], rebuild_tokens[k]
@@ -95,34 +189,72 @@ bots_json() {
               rebuild_tokens: ($r[11] | tonumber), fail_reasons: {}}
             + if $r[2] == "Researcher" then {ideas: ($r[8] | tonumber), adopted: ($r[9] | tonumber)} else {} end))
       | reduce ($rows[] | select(.[0] == "F")) as $f (.; .[$f[1]][$f[2]].fail_reasons[$f[4]] = ($f[3] | tonumber))
-      | map_values(map_values(.fail_reasons |= (to_entries | sort_by(-.value, .key) | from_entries)))'
+      | map_values(map_values(.fail_reasons |= (to_entries | sort_by(-.value, .key) | from_entries)))
+      | ($rows | map(select(.[0] == "D")) | group_by(.[1] + "\t" + .[2])
+          | map({key: (.[0][1] + "\t" + .[0][2]), value: (map(.[3] | tonumber) | sort
+            | if length % 2 == 1 then .[length / 2 | floor] else (.[length / 2 - 1] + .[length / 2]) / 2 end)}) | from_entries) as $median
+      | ($rows | map(select(.[0] == "P")) | group_by(.[1] + "\t" + .[2])
+          | map({key: (.[0][1] + "\t" + .[0][2]), value: map(.[3])}) | from_entries) as $prs
+      | reduce ($rows[] | select(.[0] == "M")) as $m (.;
+          .[$m[1]].Engineer.models[$m[2]] = {runs: ($m[3] | tonumber), pr: ($m[4] | tonumber), decision: ($m[5] | tonumber),
+            fail: ($m[6] | tonumber), median_minutes: $median[$m[1] + "\t" + $m[2]], ci_fixed: ($m[9] | tonumber),
+            chinese_fix: ($m[7] | tonumber), fallback: ($m[8] | tonumber), prs: ($prs[$m[1] + "\t" + $m[2]] // [])})
+      | reduce ($rows[] | select(.[0] == "S")) as $s (.; .[$s[1]].Engineer.skips.pr_limit = ($s[2] | tonumber))'
+}
+
+# 見送った LLM機の Engineer の回。ログの名前の日時（起動した時刻）で期間に入るものを、リポジトリごとに数える
+skips_json() {
+  local from to
+  [ -d "$state_dir/logs" ] || { echo '{}'; return; }
+  from=$(date -r "$since" +%Y%m%d-%H%M%S)
+  to=$(date -r "$until" +%Y%m%d-%H%M%S)
+  # 書き終えた時刻は起動より後なので、期間の始まりより前に書き終えたログは読まない
+  find "$state_dir/logs" -name '*.log' -newermt "$(date -r "$since" '+%Y-%m-%d %H:%M:%S')" -print0 2>/dev/null |
+    xargs -0 grep -H 'ので、LLM機の Engineer の回を見送ります$' 2>/dev/null |
+    awk -v from="$from" -v to="$to" '
+      {
+        i = index($0, ".log:")
+        f = substr($0, 1, i - 1)
+        sub(/^.*\//, "", f)
+        if (f !~ /-[0-9]{8}-[0-9]{6}$/) next
+        at = substr(f, length(f) - 14)
+        if (at < from || at >= to) next
+        repo = substr(f, 1, length(f) - 16)
+        kind = (index($0, "ほかの LLM機の回が動いている") > 0) ? "llm_lock" : "llm_busy"
+        printf "%s\t%s\n", repo, kind
+      }' |
+    jq -Rn '[inputs | split("\t")] | group_by(.[0]) | map({key: .[0][0], value: (group_by(.[1]) | map({key: .[0][1], value: length}) | from_entries)}) | from_entries'
 }
 
 # PR の自動レビュー。リポジトリの場所で gh を呼ぶ
 reviewer_json() {
-  local since_iso result="{}" f name dir prs issues counts followups
+  local since_iso until_iso result="{}" f name dir prs issues counts followups range
   since_iso=$(date -u -r "$since" +%Y-%m-%dT%H:%M:%SZ)
+  until_iso=$(date -u -r "$until" +%Y-%m-%dT%H:%M:%SZ)
+  range="created:${since_iso%%T*}..${until_iso%%T*}"
   for f in "$state_dir"/repos/*; do
     [ -f "$f" ] || continue
     name=$(basename "$f")
     dir=$(cat "$f")
-    if prs=$(cd "$dir" 2>/dev/null && gh pr list --state all --limit 200 --search "created:>=${since_iso%%T*}" --json number,createdAt,state,mergedBy,comments 2>/dev/null); then
+    if prs=$(cd "$dir" 2>/dev/null && gh pr list --state all --limit 200 --search "$range" --json number,createdAt,state,mergedBy,comments 2>/dev/null); then
       # 見出しの書き方はリポジトリで違うので、判定はワークフロー（github-actions）がマージしたかで行う
       # 要確認の理由の文はリポジトリのワークフローで少しずつ違うので、決まりで止まったものは共通の言い回しで見分ける
-      counts=$(jq -c --arg since "$since_iso" '
+      # by_pr（PR の番号ごとの判定）は、Engineer のモデルごとの要確認に使い、出力からは除く
+      counts=$(jq -c --arg since "$since_iso" --arg until "$until_iso" '
         def reasons: split("\n") | .[0:(map(test("確認をお願いします")) | index(true) // length)] | map(select(startswith("- ")));
         def by_rule: reasons | length > 0 and all(test("ファイルを変更しています|no-auto-merge"));
-        [.[] | select(.createdAt >= $since)
+        [.[] | select(.createdAt >= $since and .createdAt < $until)
           | [.comments[].body | select(startswith("## 自動レビュー"))] as $reviews
-          | if ((.mergedBy.login // "") | test("github-actions")) then "auto_merged"
+          | {number: (.number | tostring), class: (if ((.mergedBy.login // "") | test("github-actions")) then "auto_merged"
             elif ($reviews | length) == 0 then "not_reviewed"
-            elif ($reviews | last | by_rule) then "by_rule" else "by_review" end]
-        | {prs: length, auto_merged: map(select(. == "auto_merged")) | length,
+            elif ($reviews | last | by_rule) then "by_rule" else "by_review" end)}]
+        | (map({key: .number, value: .class}) | from_entries) as $by_pr | map(.class)
+        | {by_pr: $by_pr, prs: length, auto_merged: map(select(. == "auto_merged")) | length,
            needs_check: map(select(. == "by_rule" or . == "by_review")) | length, not_reviewed: map(select(. == "not_reviewed")) | length,
            needs_check_by_rule: map(select(. == "by_rule")) | length, needs_check_by_review: map(select(. == "by_review")) | length}' <<< "$prs")
-      if issues=$(cd "$dir" 2>/dev/null && gh issue list --state all --limit 200 --search "created:>=${since_iso%%T*}" --json number,createdAt,state,author 2>/dev/null); then
-        followups=$(jq -c --arg since "$since_iso" '
-          [.[] | select(.createdAt >= $since and ((.author.login // "") | test("github-actions")))]
+      if issues=$(cd "$dir" 2>/dev/null && gh issue list --state all --limit 200 --search "$range" --json number,createdAt,state,author 2>/dev/null); then
+        followups=$(jq -c --arg since "$since_iso" --arg until "$until_iso" '
+          [.[] | select(.createdAt >= $since and .createdAt < $until and ((.author.login // "") | test("github-actions")))]
           | {created: length, open: map(select(.state == "OPEN")) | length}' <<< "$issues")
       else
         followups=null
@@ -138,13 +270,14 @@ reviewer_json() {
 
 # スキルの呼び出し。期間内に更新された会話の記録だけを読む
 skills_json() {
-  local since_iso
+  local since_iso until_iso
   since_iso=$(date -u -r "$since" +%Y-%m-%dT%H:%M:%SZ)
+  until_iso=$(date -u -r "$until" +%Y-%m-%dT%H:%M:%SZ)
   [ -d "$projects_dir" ] || { echo '{}'; return; }
   # macOS の find の -newermt は「@秒数」を受け付けないので、日時の文字列で渡す
   find "$projects_dir" -name '*.jsonl' -newermt "$(date -r "$since" '+%Y-%m-%d %H:%M:%S')" -print0 2>/dev/null |
     xargs -0 grep -h '"name":"Skill"' 2>/dev/null |
-    jq -rR --arg since "$since_iso" 'fromjson? | select((.timestamp // "") >= $since)
+    jq -rR --arg since "$since_iso" --arg until "$until_iso" 'fromjson? | select((.timestamp // "") >= $since and (.timestamp // "") < $until)
       | .message.content[]? | select(.type? == "tool_use" and .name == "Skill") | .input.skill // empty' |
     jq -Rn '[inputs] | group_by(.) | map({key: .[0], value: length}) | from_entries'
 }
@@ -157,7 +290,7 @@ usage_json() {
   runs=$(for f in "$state_dir"/logs/*.stream.jsonl; do
     [ -f "$f" ] || continue
     m=$(stat -f %m "$f")
-    [ "$m" -ge "$since" ] || continue
+    [ "$m" -ge "$since" ] && [ "$m" -lt "$until" ] || continue
     grep -h '"rate_limit_event"' "$f" 2>/dev/null | jq -sc --arg repo "$(basename "$f" .stream.jsonl | sed -E 's/-([12]-)?[0-9]{8}-[0-9]{6}$//')" --argjson end "$m" '
       def pct: .utilization * 100 + 0.5 | floor;
       def used(w): [.[] | .rate_limit_info.unifiedWindows[w] // empty] | if length == 0 then null
@@ -168,8 +301,8 @@ usage_json() {
     role: (.[3] | if test("^(Engineer #[0-9]+|#[0-9]+ に着手)") then "Engineer" elif test("^(Planner|企画)") then "Planner"
       elif test("^Auditor（全体の回）") then "Sweep" elif test("^(Auditor|精査)") then "Auditor" elif test("^(Researcher|探索)") then "Researcher" elif test("^Evaluator") then "Evaluator"
       elif test("^Tutor") then "Tutor" else "" end)}]')
-  jq -sc --argjson since "$since" --argjson runs "${runs:-[]}" --argjson starts "${starts:-[]}" '
-    [.[] | select(.at >= $since)] | sort_by(.at) as $r
+  jq -sc --argjson since "$since" --argjson until "$until" --argjson runs "${runs:-[]}" --argjson starts "${starts:-[]}" '
+    [.[] | select(.at >= $since and .at < $until)] | sort_by(.at) as $r
     | if ($r | length) < 2 then null else
       ($r[0].at) as $from | ($r[-1].at) as $to
       | def inc(w): [range(1; $r | length) as $i | $r[$i - 1][w] as $a | $r[$i][w] as $b | select($a != null and $b != null)
@@ -184,23 +317,43 @@ usage_json() {
     end' "$state_dir/usage.jsonl"
 }
 
-result=$(jq -n --argjson days "$days" --argjson bots "$(bots_json)" --argjson reviewer "$(reviewer_json)" --argjson usage "$(usage_json)" \
-  --argjson skills "$(skills_json)" '{days: $days, bots: $bots, reviewer: $reviewer, usage: $usage, skills: $skills}')
+# Engineer のモデルごとの要確認は、Reviewer の PR ごとの判定（by_pr）を、その回の PR の番号で引いて数える。
+# 見送りは、ログから数えた分とできごとから数えた分をまとめ、Engineer の回がないリポジトリでも Engineer として出す
+result=$(jq -n --argjson days "$days" --argjson since "$since" --argjson until "$until" --argjson bots "$(bots_json)" \
+  --argjson reviewer "$(reviewer_json)" --argjson usage "$(usage_json)" --argjson skills "$(skills_json)" --argjson skips "$(skips_json)" '
+  ($bots | reduce ($skips | to_entries[]) as $s (.; .[$s.key].Engineer.skips += $s.value)
+    | map_values(if .Engineer then .Engineer = ({runs: 0, pr: 0, issue: 0, decision: 0, fail: 0, rebuilds: 0, rebuild_tokens: 0, fail_reasons: {}, models: {}}
+        + .Engineer | .skips = ({llm_lock: 0, llm_busy: 0, pr_limit: 0} + .skips)) else . end)
+    | with_entries(.key as $repo | .value |= (if .Engineer then .Engineer.models |= (to_entries | sort_by(.key)
+        | map(.value |= (($reviewer[$repo].by_pr // null) as $by | .prs as $prs
+          | (if $by == null then {needs_check: null, needs_check_by_rule: null, needs_check_by_review: null}
+             else [$prs[] | $by[.] // empty] as $c | {needs_check: ($c | map(select(. == "by_rule" or . == "by_review")) | length),
+               needs_check_by_rule: ($c | map(select(. == "by_rule")) | length), needs_check_by_review: ($c | map(select(. == "by_review")) | length)} end) as $n
+          | del(.prs) + $n)) | from_entries) else . end))) as $b
+  | {days: $days, since: $since, until: $until, bots: $b, reviewer: ($reviewer | map_values(if . == null then . else del(.by_pr) end)),
+     usage: $usage, skills: $skills}')
 
 if [ -n "$json" ]; then
   echo "$result"
   exit 0
 fi
 
-jq -r '
-  "直近 \(.days) 日",
+jq -r --arg header "$header" '
+  def minutes: if . == null then "-" else round | if . >= 60 then "\(. / 60 | floor)h\(. % 60 | tostring | if length < 2 then "0" + . else . end)m" else "\(.)m" end end;
+  $header,
   "",
   "# 自動開発の Bot",
   (.bots | to_entries[] | .key, (.value | to_entries[]
     | "  \(.key)  回 \(.value.runs)  PR \(.value.pr)  Issue \(.value.issue)  判断待ち \(.value.decision)  失敗 \(.value.fail)"
       + (if .value.ideas then "  案 \(.value.ideas)  採用 \(.value.adopted)" else "" end)
       + (if .value.rebuilds > 0 then "  作り直し \(.value.rebuilds) 回（\(.value.rebuild_tokens) トークン）" else "" end),
-      (.value.fail_reasons | to_entries[] | "    \(.key)  \(.value)"))),
+      (.value.fail_reasons | to_entries[] | "    \(.key)  \(.value)"),
+      (.value.models // {} | to_entries[] | "    \(.key)  回 \(.value.runs)  PR \(.value.pr)  判断待ち \(.value.decision)  失敗 \(.value.fail)"
+        + "  時間の中央値 \(.value.median_minutes | minutes)"
+        + (if .value.needs_check == null then "  要確認 -"
+           else "  要確認 \(.value.needs_check)（決まり \(.value.needs_check_by_rule)・判断 \(.value.needs_check_by_review)）" end)
+        + "  CI の直し \(.value.ci_fixed)  中国語の直し \(.value.chinese_fix)  LLM機に届かず戻した \(.value.fallback)"),
+      (.value.skips // empty | "    見送り  LLM機のロック \(.llm_lock)  LLM機をほかの処理が使用 \(.llm_busy)  PR の上限 \(.pr_limit)"))),
   "",
   "# Reviewer（PR の自動レビュー）",
   (.reviewer | to_entries[] | if .value == null then "  \(.key)  取得できませんでした"
