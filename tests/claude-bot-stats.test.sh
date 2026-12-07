@@ -242,12 +242,112 @@ FAKE_ISSUES="[$(issue 1 600 OPEN app/github-actions),$(issue 2 600 CLOSED app/gi
 assert_eq "ワークフローが作った期間内の Issue を、作った数と開いている数で数える" '{"created":2,"open":1}' \
   "$(q '.reviewer["my-app"].followup_issues')"
 
-# ---- スキル ----
+# ---- Engineer の回をモデルで分ける ----
+
+# 着手の「Engineer #N（qwen）」「（opus）」でモデルを決める。モデルのない前の文言の回は opus として数える（替える前は Opus だけのため）
+# 時間は、着手から、その回の PR・判断待ち・失敗までの終わり（end）の合計（中国語の直しの回は含め、あとの CI の直しの回は含めない）
+engineer_models() {
+  event 9000 my-app start "#10 に着手"
+  event 8950 my-app end "10 ターン、20m"
+  event 8900 my-app pr "#30 🤖 [add] 前の文言の回"
+  event 8000 my-app start "Engineer #11（opus）"
+  event 7990 my-app notice "LLM機に届かない（/v1/models が HTTP 000）ので、Engineer の回を opus で動かす"
+  event 7950 my-app end "5 ターン、10m"
+  event 7900 my-app decision "#11: 判断待ちで止まりました。Issue のコメントを見てください"
+  event 7000 my-app start "Engineer #12（qwen）"
+  event 6900 my-app end "30 ターン、1h05m"
+  event 6890 my-app notice "#12: PR に中国語が混ざっていた（2 行）。Engineer に直させる（qwen）"
+  event 6800 my-app end "3 ターン、5m"
+  event 6790 my-app notice "#12: 中国語の混ざりを直した"
+  event 6780 my-app pr "#31 🤖 [add] Qwen の回その1"
+  event 6000 my-app start "Engineer #13（qwen）"
+  event 5900 my-app end "20 ターン、35m"
+  event 5890 my-app pr "#32 🤖 [add] Qwen の回その2"
+  event 5000 my-app notice "PR #32: CI の失敗を直させる（qwen）"
+  event 4900 my-app end "5 ターン、4m"
+  event 4800 my-app notice "PR #32: CI の失敗を直して push した"
+  event 4000 my-app start "Engineer #14（qwen）"
+  event 3950 my-app end "1 ターン、1m"
+  event 3900 my-app fail "#14: claude が終了コード 1 で止まりました"
+}
+setup
+engineer_models
+assert_eq "Engineer の回を、着手のモデルで qwen と opus に分けて数える" \
+  '{"opus":{"runs":2,"pr":1,"decision":1,"fail":0},"qwen":{"runs":3,"pr":2,"decision":0,"fail":1}}' \
+  "$(q '.bots["my-app"].Engineer.models | map_values({runs, pr, decision, fail})')"
+assert_eq "モデルで分けても、Engineer 全体の数は今までどおり出す" '{"runs":5,"pr":3}' "$(q '.bots["my-app"].Engineer | {runs, pr}')"
+assert_eq "1回の時間の中央値を、モデルごとに分で出す" '{"opus":15,"qwen":35}' \
+  "$(q '.bots["my-app"].Engineer.models | map_values(.median_minutes)')"
+assert_eq "中国語の直し・CI の直し・LLM機に届かず Opus に戻した回を、モデルごとに数える" \
+  '{"opus":{"chinese_fix":0,"ci_fixed":0,"fallback":1},"qwen":{"chinese_fix":1,"ci_fixed":1,"fallback":0}}' \
+  "$(q '.bots["my-app"].Engineer.models | map_values({chinese_fix, ci_fixed, fallback})')"
+
+# 要確認は、そのモデルの回が作った PR（できごとの pr の番号）を、Reviewer と同じ決め方で分ける
+setup
+engineer_models
+FAKE_PRS="[$(review 30 "" "$(needs_check "$rule")"),$(review 31 "" "$(needs_check "$judged")"),$(review 32 app/github-actions "## 自動レビュー: マージしました")]"
+assert_eq "モデルごとに、PR のうち要確認になった数を、決まりと判断に分けて数える" \
+  '{"opus":{"needs_check":1,"needs_check_by_rule":1,"needs_check_by_review":0},"qwen":{"needs_check":1,"needs_check_by_rule":0,"needs_check_by_review":1}}' \
+  "$(q '.bots["my-app"].Engineer.models | map_values({needs_check, needs_check_by_rule, needs_check_by_review})')"
+assert_eq "Reviewer の出力には、PR ごとの判定を残さない" 'false' "$(q '.reviewer["my-app"] | has("by_pr")')"
+setup
+engineer_models
+FAKE_GH_FAIL=1
+assert_eq "gh が失敗したリポジトリは、モデルごとの要確認を null にする" '{"opus":null,"qwen":null}' \
+  "$(q '.bots["my-app"].Engineer.models | map_values(.needs_check)')"
+
+# 見送った起動。LLM機のロックとほかの処理は、ログ（logs/<リポジトリ>-<日時>.log）の「LLM機の Engineer の回を見送ります」から、
+# PR の上限は、上限に当たり始めた起動のできごとから数える
+skip_log() { # 何秒前 ファイル名 本文
+  mkdir -p "$state/logs"
+  echo "$3" > "$state/logs/$2"
+  touch -t "$(date -r "$((now - $1))" +%Y%m%d%H%M.%S)" "$state/logs/$2"
+}
+setup
+event 3000 my-app start "Engineer #12（qwen）"
+skip_log 2000 my-app-20261122-112640.log "ほかの LLM機の回が動いているので、LLM機の Engineer の回を見送ります"
+skip_log 1700 my-app-20261122-113140.log "ほかの LLM機の回が動いているので、LLM機の Engineer の回を見送ります"
+skip_log 1400 my-app-20261122-113640.log "LLM機をほかの処理が使う時間帯（quiet=03:00-05:00）ので、LLM機の Engineer の回を見送ります"
+skip_log 1100 other-app-20261122-114140.log "ほかの LLM機の回が動いているので、LLM機の Engineer の回を見送ります"
+skip_log $((8 * day)) my-app-20261114-120000.log "ほかの LLM機の回が動いているので、LLM機の Engineer の回を見送ります"
+skip_log 800 my-app-20261122-114640.log "claude が終了コード 1 で止まりました"
+event 600 my-app notice "開いている自動開発の PR が上限（2 件）に当たったので、Engineer の回を見送る"
+assert_eq "見送った起動を、LLM機のロック・ほかの処理・PR の上限に分けて、期間内のものだけ数える" \
+  '{"llm_lock":2,"llm_busy":1,"pr_limit":1}' "$(q '.bots["my-app"].Engineer.skips')"
+assert_eq "Engineer の回がないリポジトリでも、見送りがあれば Engineer として出す" '{"runs":0,"skips":{"llm_lock":1,"llm_busy":0,"pr_limit":0}}' \
+  "$(q '.bots["other-app"].Engineer | {runs, skips}')"
+
+# ---- 期間の指定 ----
 
 skill_line() { # 何秒前 スキル名
   jq -cn --arg t "$(iso "$((now - $1))")" --arg s "$2" \
     '{type: "assistant", timestamp: $t, message: {content: [{type: "tool_use", name: "Skill", input: {skill: $s}}]}}'
 }
+
+# --since・--until（この Mac のタイムゾーンの日付。--until の日を含む）で、替える前と後のように期間を決めて比べられる
+setup
+event $((12 * day)) my-app start "#1 に着手"
+event $((11 * day)) my-app start "#2 に着手"
+event $((11 * day - 60)) my-app pr "#5 期間内の PR"
+event $((6 * day)) my-app start "Engineer #3（qwen）"
+FAKE_PRS="[$(pr 5 $((11 * day)) MERGED app/github-actions "## 自動レビュー: マージしました"),$(pr 6 600 MERGED app/github-actions "## 自動レビュー: マージしました")]"
+{
+  skill_line $((11 * day)) recruiter
+  skill_line 600 yomiyasu
+} > "$projects/p1/a.jsonl"
+touch "$projects/p1/a.jsonl"
+assert_eq "--since と --until の期間の回だけを数える" '{"runs":1,"pr":1,"models":["opus"]}' \
+  "$(q '.bots["my-app"].Engineer | {runs, pr, models: (.models | keys)}' --since 2026-11-11 --until 2026-11-11)"
+assert_eq "期間の始まりと終わりを、時刻（秒）で出力に入れる" \
+  "{\"since\":$(date -j -f '%Y-%m-%d %H:%M:%S' '2026-11-11 00:00:00' +%s),\"until\":$(date -j -f '%Y-%m-%d %H:%M:%S' '2026-11-12 00:00:00' +%s)}" \
+  "$(q '{since, until}' --since 2026-11-11 --until 2026-11-11)"
+assert_eq "--days のときは、今を終わりにする" "{\"since\":$((now - 7 * day)),\"until\":$now}" "$(q '{since, until}')"
+assert_eq "--until がなければ、今までを数える" '3' "$(q '.bots["my-app"].Engineer.runs' --since 2026-11-10)"
+assert_eq "Reviewer も、期間に作られた PR だけを数える" '1' "$(q '.reviewer["my-app"].prs' --since 2026-11-11 --until 2026-11-11)"
+assert_eq "スキルも、期間に呼ばれたものだけを数える" '{"recruiter":1}' "$(q '.skills' --since 2026-11-11 --until 2026-11-11)"
+assert_eq "日付の形でない --since は受け付けない" '2' "$("$bin/claude-bot-stats" --since 11/11 >/dev/null 2>&1; echo $?)"
+
+# ---- スキル ----
 
 setup
 {
@@ -427,6 +527,23 @@ assert_eq "テキストでは、失敗の理由を役割の行の下に多い順
 assert_eq "テキストでは、Researcher の行に案と採用の数を続けて出す" "1" "$(grep -c '^  Researcher  回 1  .*  失敗 0  案 5  採用 2$' <<< "$out")"
 assert_eq "テキストでは、Reviewer の行に要確認の内訳と古くなった記述の Issue を続けて出す" "1" \
   "$(grep -c '要確認 1  レビュー前 0  決まりで要確認 1  判断で要確認 0  古くなった記述の Issue 1（開 1）$' <<< "$out")"
+
+setup
+engineer_models
+FAKE_PRS="[$(review 30 "" "$(needs_check "$rule")"),$(review 31 "" "$(needs_check "$judged")")]"
+event 500 my-app notice "開いている自動開発の PR が上限（2 件）に当たったので、Engineer の回を見送る"
+out=$("$bin/claude-bot-stats" 2>/dev/null)
+assert_eq "テキストでは、Engineer の失敗の理由の下に、モデルごとの行と見送りの行を出す" \
+  "$(printf '    claude が終了コード 1 で止まりました  1\n    opus  回 2  PR 1  判断待ち 1  失敗 0  時間の中央値 15m  要確認 1（決まり 1・判断 0）  CI の直し 0  中国語の直し 0  LLM機に届かず戻した 1\n    qwen  回 3  PR 2  判断待ち 0  失敗 1  時間の中央値 35m  要確認 1（決まり 0・判断 1）  CI の直し 1  中国語の直し 1  LLM機に届かず戻した 0\n    見送り  LLM機のロック 0  LLM機をほかの処理が使用 0  PR の上限 1')" \
+  "$(grep -A4 '^  Engineer' <<< "$out" | tail -n 4)"
+out=$("$bin/claude-bot-stats" --since 2026-11-20 --until 2026-11-22 2>/dev/null)
+assert_eq "テキストでは、期間を指定したら、始まりと終わりの日付を出す" "2026-11-20〜2026-11-22" "$(head -n 1 <<< "$out")"
+setup
+event 3000 my-app start "Engineer #1（qwen）"
+FAKE_GH_FAIL=1
+out=$("$bin/claude-bot-stats" 2>/dev/null)
+assert_eq "テキストでは、時間と要確認がわからなければ「-」と出す" "1" \
+  "$(grep -c '^    qwen  回 1  PR 0  判断待ち 0  失敗 0  時間の中央値 -  要確認 -  CI の直し 0' <<< "$out")"
 
 setup
 usage_rec 5000 my-app 40 60

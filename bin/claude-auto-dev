@@ -233,6 +233,15 @@ pr_limit() {
     echo "${CLAUDE_AUTO_DEV_WEEKEND_PRS:-4}"
   fi
 }
+# 着手できる Issue があるのに PR の上限で見送ったことを、claude-bot-stats が数えられるよう、できごとに残す。
+# 5分おきの起動で同じできごとが並ばないよう、上限に当たり始めた最初の起動だけ残し、上限より少なくなったら印を外す
+pr_limit_mark="$state_dir/pr-limit/$name"
+pr_limit_hit() {
+  [ ! -f "$pr_limit_mark" ] || return 0
+  mkdir -p "$state_dir/pr-limit"
+  : > "$pr_limit_mark"
+  event notice "開いている自動開発の PR が上限（$(pr_limit) 件）に当たったので、Engineer の回を見送る"
+}
 # 最後まで確かめるなら 0、何もしないなら 1 を返す
 quick_wanted() {
   local interval open_issues counts open_prs ci n sha
@@ -268,7 +277,12 @@ quick_wanted() {
   while IFS=$'\t' read -r n sha; do
     [ -z "$n" ] || [ "$(cat "$state_dir/ci-fix-notified/$name/$n" 2>/dev/null)" = "$sha" ] || return 0
   done < <(jq -r '.[] | select(.fixed) | "\(.number)\t\(.sha)"' <<< "$ci")
-  [ "$ready_count" -gt 0 ] && [ "$(jq length <<< "$open_prs")" -lt "$(pr_limit)" ] && return 0
+  if [ "$(jq length <<< "$open_prs")" -lt "$(pr_limit)" ]; then
+    rm -f "$pr_limit_mark"
+    [ "$ready_count" -gt 0 ] && return 0
+  elif [ "$ready_count" -gt 0 ]; then
+    pr_limit_hit
+  fi
   return 1
 }
 quick_wanted || exit 0
@@ -1083,7 +1097,11 @@ fi
 if [ "$mode" = implement ]; then
   [ -n "$issue" ] || exit 0
   open_prs=$(gh pr list --label auto-dev --state open --json number | jq length) || exit 1
-  [ "$open_prs" -lt "$(pr_limit)" ] || exit 0
+  if [ "$open_prs" -ge "$(pr_limit)" ]; then
+    pr_limit_hit
+    exit 0
+  fi
+  rm -f "$pr_limit_mark"
   # go.mod が求める Go の版が手元の Go より新しい（GOTOOLCHAIN=local なので自分では取得しない）と、Engineer はテストを
   # 動かせずに判断待ちで止まる。原因はリポジトリ全体のものなので、Claude を起動する前に見つけて、直るまで見送る。
   # 起動した回として数えないよう、1日の回数・起動の時刻（daily・pace-last・launched）を進める前に、
