@@ -198,6 +198,81 @@ log="$state_dir/logs/$log_name"
 # gh の一覧は、件数を指定しないと新しい順の30件で切れる。古い Issue を取りこぼさないよう、どの一覧も件数を指定する
 issue_limit="${CLAUDE_AUTO_DEV_ISSUE_LIMIT:-1000}"
 
+# 前に動いた時刻（ファイル $1）から $2 秒たったか
+due() { [ $(($(date +%s) - $(cat "$1" 2>/dev/null || echo 0))) -ge "$2" ]; }
+# CI で落ちた PR を選ぶ（下の「CI の直しの回」）。gh pr list の JSON を受け取り、落ちた PR ごとに番号・版・直させたか・実行の番号を出す
+ci_failed_prs() {
+  jq -c '[.[] | . as $pr
+    | ([.comments[] | select(((.author.login // "") | test("github-actions")) and (.body | startswith("## 自動レビュー")))] | last) as $c
+    | select($c != null and ($c.body | contains("かテストが通りませんでした"))
+      and ($c.body | contains("レビューした版: `" + $pr.headRefOid + "`")))
+    | {number, title, body, branch: .headRefName, sha: .headRefOid,
+      fixed: ([.labels[].name] | index("auto-ci-fixed") != null),
+      run: ([$c.body | match("actions/runs/([0-9]+)").captures[0].string] | first // "")}]'
+}
+
+# ---- 起動のはじめの軽い確かめ ----
+# launchd の間隔を短く（5分）しても重くならないよう、何もしない起動は、少ない gh の呼び出しで見分けて、すぐに終わる。
+# 何もしない起動は1日に数百回になるので、GitHub にそれ以上問い合わせず（git fetch もしない）、使用率も取らず、できごともログも残さない。
+# 確かめるのは次のとおり。どれかに当たれば、今までどおり最後まで確かめる（gh が失敗したときも、知らせるために最後まで進む）。
+# - ほかの回（Planner・Auditor・Researcher・Evaluator・Tutor）を確かめる時刻か。前に Claude を起動してから、使用量の段階の間隔
+#   （下の「ペース配分」。前の回の段階で見る）がたっていて、前に確かめてから CLAUDE_AUTO_DEV_ROLES_CHECK_INTERVAL 秒（既定 55 分）たったとき。
+#   ほかの回の間隔（Planner の6時間など）は、確かめた先で今までどおり見る。ここで見るのは、確かめに行く時刻だけ
+# - 開いた Issue の一覧（1回目の gh）: 着手できる auto-ready（判断待ち・作業中でないもの）、前の回が途中で止まった auto-in-progress、
+#   前提がすべて閉じた（開いた Issue の中にない）か前提の行がない auto-blocked
+# - 開いた自動開発の PR の一覧（2回目の gh）: CI で落ちて直させるか知らせる PR。着手できる Issue があるときは、PR の件数が上限より少ないか
+# 手で動かす全体の回と、続ける回（前の回が起動したあと）は確かめない
+roles_checked_file="$state_dir/roles-checked/$name"
+pace_last_file="$state_dir/pace-last/$name"
+# Engineer の回に着手しない、開いている自動開発の PR の件数。平日は CLAUDE_AUTO_DEV_PR_MAX（既定 2）、
+# 土日は本人がマージできないので CLAUDE_AUTO_DEV_WEEKEND_PRS（既定 4）
+pr_limit() {
+  if [ "$(date -r "${CLAUDE_AUTO_DEV_NOW:-$(date +%s)}" +%u)" -le 5 ]; then
+    echo "${CLAUDE_AUTO_DEV_PR_MAX:-2}"
+  else
+    echo "${CLAUDE_AUTO_DEV_WEEKEND_PRS:-4}"
+  fi
+}
+# 最後まで確かめるなら 0、何もしないなら 1 を返す
+quick_wanted() {
+  local interval open_issues counts open_prs ci n sha
+  [ -z "$sweep_once" ] && [ "${CLAUDE_AUTO_DEV_CHAIN_INDEX:-0}" -eq 0 ] || return 0
+  case "$phase/$(cat "$pace_file" 2>/dev/null)" in
+    maintain/*) interval="${CLAUDE_AUTO_DEV_MAINTAIN_INTERVAL:-6900}" ;;
+    */eco) interval="${CLAUDE_AUTO_DEV_ECO_INTERVAL:-6900}" ;;
+    */normal) interval="${CLAUDE_AUTO_DEV_NORMAL_INTERVAL:-3300}" ;;
+    *) interval=0 ;;
+  esac
+  if due "$pace_last_file" "$interval" && due "$roles_checked_file" "${CLAUDE_AUTO_DEV_ROLES_CHECK_INTERVAL:-3300}"; then
+    mkdir -p "$state_dir/roles-checked"
+    date +%s > "$roles_checked_file"
+    return 0
+  fi
+  open_issues=$(gh issue list --state open --limit "$issue_limit" --json number,labels,body 2>/dev/null) || return 0
+  # 「着手できる auto-ready の件数 途中で止まった件数 動かせる auto-blocked の件数」
+  counts=$(jq -r '[.[].number | tostring] as $open
+    | map(. + {l: [.labels[].name]})
+    | map(select(.l | index("needs-decision") or index("in-progress") | not)) as $free
+    | [([$free[] | select((.l | index("auto-ready")) and (.l | index("auto-in-progress") | not))] | length),
+      ([.[] | select(.l | index("auto-in-progress"))] | length),
+      ([$free[] | select((.l | index("auto-blocked")) and (.l | index("auto-in-progress") | not))
+        | [(.body // "") | split("\n")[] | select(startswith("前提の Issue:"))][0] as $line
+        | select($line == null or ([$line | scan("#([0-9]+)") | .[0]] | all(. as $d | $open | index($d) | not)))] | length)]
+    | map(tostring) | join(" ")' <<< "$open_issues" 2>/dev/null) || return 0
+  read -r ready_count stale_count blocked_count <<< "$counts"
+  [ "$stale_count" -eq 0 ] && [ "$blocked_count" -eq 0 ] || return 0
+  open_prs=$(gh pr list --label auto-dev --state open --limit 100 \
+    --json number,title,body,headRefName,headRefOid,labels,comments 2>/dev/null) || return 0
+  ci=$(ci_failed_prs <<< "$open_prs" 2>/dev/null) || return 0
+  [ "$(jq '[.[] | select((.fixed | not) and .run != "")] | length' <<< "$ci")" -eq 0 ] || return 0
+  while IFS=$'\t' read -r n sha; do
+    [ -z "$n" ] || [ "$(cat "$state_dir/ci-fix-notified/$name/$n" 2>/dev/null)" = "$sha" ] || return 0
+  done < <(jq -r '.[] | select(.fixed) | "\(.number)\t\(.sha)"' <<< "$ci")
+  [ "$ready_count" -gt 0 ] && [ "$(jq length <<< "$open_prs")" -lt "$(pr_limit)" ] && return 0
+  return 1
+}
+quick_wanted || exit 0
+
 # 前の回が落ちて auto-in-progress のまま残った Issue は、もう誰も拾わないので、判断待ちにして知らせる。
 # ロックを取れているので、今ほかに動いている回はない。gh が失敗したら（ログイン切れなど）、黙って終わらずに知らせる
 stale=$(set -o pipefail; gh issue list --label auto-in-progress --state open --limit "$issue_limit" --json number | jq -r '.[].number') || {
@@ -481,9 +556,6 @@ tutor_missing() {
   fi
 }
 
-# 前に動いた時刻（ファイル $1）から $2 秒たったか
-due() { [ $(($(date +%s) - $(cat "$1" 2>/dev/null || echo 0))) -ge "$2" ]; }
-
 # ---- ペース配分 ----
 # 週の使用量を、リセットの時刻にちょうど使い切るように動かし方を変える。上限に当たってから止まるだけだと、
 # 対話のセッションで多く使った週は途中で尽き、少ない週は余ったままリセットされるため。
@@ -648,6 +720,41 @@ if [ "$pace" = eco ] || [ "${fable_used:-0}" -ge 100 ] ||
   fable=off
 fi
 
+# ---- Claude の回の関門 ----
+# Claude の枠を使う回（Planner・Auditor・Researcher・Evaluator・Tutor と、Opus の Engineer の回）を、いま起動してよいか。
+# 起動できない理由を claude_wait に入れる（起動してよければ空）。ほかの回を選ぶ前に決め、起動できないときはほかの回を選ばない。
+# そうすれば、Claude の回が待っている間も、LLM機の Engineer の回（Claude の枠を使わない）は、Issue があれば動ける。
+# LLM機の Engineer の回を止めるのは、LLM機のロック（下の「LLM機を取り合わない」）と、開いている自動開発の PR の上限だけにする。
+# - 使用量の上限に当たった回が残した解除の時刻までは、起動しない。上限は全リポジトリで共有なので、ファイルもリポジトリごとに分けない
+# - 平日の日中は、5時間の枠が残り少なければ起動しない。対話のセッションと同じ枠を使うので、残りを本人に空ける。
+#   夜間と土日は本人が使わないので、見ない
+# - 続ける回（1回の起動の2回目から）は、5時間の枠が残り少なければ動かさない。曜日も時間帯も問わない。
+#   続けて動かすと上限まで進み、上限に当たると対話のセッションも解除まで止まるため
+# - 速めるとき以外は、前に Claude を起動してから決まった時間がたつまで待つ（launchd の間隔が短くても、回を増やさない）。
+#   既定は、目標の近くで1時間、控えるときで2時間（呼ばれる時刻が数秒ずれても通るよう、少し短くしてある）。
+#   保守の段階では、使用量によらず2時間おき（Eco と同じ間隔）。手で動かした全体の回は、本人が待っているので待たない
+#   （間隔で待つときは claude_wait を interval にする。手で動かした回の理由には出さない）
+usage_limit_file="$state_dir/usage-limit"
+weekday=$(date -r "$now" +%u)
+claude_wait=
+if [ "$(date +%s)" -lt "$(cat "$usage_limit_file" 2>/dev/null || echo 0)" ]; then
+  claude_wait="使用量の上限の解除を待っている"
+elif [ "$weekday" -le 5 ] && [ "$hour" -ge "${CLAUDE_AUTO_DEV_TALK_FROM:-8}" ] &&
+  [ "${hours_used:-0}" -ge "${CLAUDE_AUTO_DEV_TALK_RESERVE:-70}" ]; then
+  claude_wait="平日の日中で、5時間の枠が残り少ない"
+elif [ "${CLAUDE_AUTO_DEV_CHAIN_INDEX:-0}" -ge 1 ] && [ "${hours_used:-0}" -ge "${CLAUDE_AUTO_DEV_BOOST_RESERVE:-70}" ]; then
+  claude_wait=interval
+elif [ -z "$sweep_once" ]; then
+  if [ "$phase" = maintain ]; then
+    due "$pace_last_file" "${CLAUDE_AUTO_DEV_MAINTAIN_INTERVAL:-6900}" || claude_wait=interval
+  else
+    case "$pace" in
+      eco) due "$pace_last_file" "${CLAUDE_AUTO_DEV_ECO_INTERVAL:-6900}" || claude_wait=interval ;;
+      normal) due "$pace_last_file" "${CLAUDE_AUTO_DEV_NORMAL_INTERVAL:-3300}" || claude_wait=interval ;;
+    esac
+  fi
+fi
+
 # Auditor の全体の回にするか決める。毎日の Auditor の回は、その日にマージされた PR の差分から見る。全体の回は、
 # 差分を使わずにデフォルトブランチの全体を読み、PR が積み重なってできた問題を直す Issue の案にする（auditor スキルの「全体の回」）。
 # Auditor の手順があるリポジトリで、段階に合わせて起動する。
@@ -730,7 +837,7 @@ fi
 # Fable を使える（上の off でない）ときに起動する。ほかの回より先に決める。
 # 前の Evaluator の回の時刻は、うまくいった回だけが残す（失敗した回は、次の起動でやり直す）
 evaluate_last_file="$state_dir/evaluate-last/$name"
-if [ "$mode" = implement ] && [ "$fable" != off ] && has_file .claude/evaluator.md &&
+if [ "$mode" = implement ] && [ -z "$claude_wait" ] && [ "$fable" != off ] && has_file .claude/evaluator.md &&
   due "$evaluate_last_file" "${CLAUDE_AUTO_DEV_EVALUATE_INTERVAL:-604800}"; then
   mode=evaluate
 fi
@@ -740,7 +847,7 @@ fi
 # うまくいった回の日付は、回の中で残す（失敗した回は、次の起動でやり直す）
 tutor_stage=
 tutor_day=$(date -r "$now" +%Y-%m-%d)
-if [ "$mode" = implement ] && has_file .claude/tutor.md && [ "$hour" -ge "${CLAUDE_AUTO_DEV_TUTOR_FROM:-6}" ]; then
+if [ "$mode" = implement ] && [ -z "$claude_wait" ] && has_file .claude/tutor.md && [ "$hour" -ge "${CLAUDE_AUTO_DEV_TUTOR_FROM:-6}" ]; then
   case "$(date -r "$now" +%u)" in
     2 | 5) tutor_stage=feed ;;
     7) tutor_stage=review ;;
@@ -750,7 +857,7 @@ if [ "$mode" = implement ] && has_file .claude/tutor.md && [ "$hour" -ge "${CLAU
 fi
 
 review_last_file="$state_dir/review-last/$name"
-if [ "$mode" = implement ] && ! rests_with_fable review && has_file .claude/auditor.md && due "$review_last_file" "${CLAUDE_AUTO_DEV_REVIEW_INTERVAL:-86400}"; then
+if [ "$mode" = implement ] && [ -z "$claude_wait" ] && ! rests_with_fable review && has_file .claude/auditor.md && due "$review_last_file" "${CLAUDE_AUTO_DEV_REVIEW_INTERVAL:-86400}"; then
   fetch_all_issues
   review_targets=$(echo "$all_issues" | jq -c '[.[] | select(.state == "OPEN") | select([.labels[].name]
     | index("auto-planned") and (index("auto-reviewed") or index("auto-in-progress") or index("in-progress") | not))
@@ -765,7 +872,7 @@ if [ "$mode" = implement ] && ! rests_with_fable review && has_file .claude/audi
 fi
 
 # Auditor の全体の回を、毎日の回のあとに決める（決め方は上の「全体の回にするか決める」）
-if [ "$mode" = implement ] && sweep_wanted; then
+if [ "$mode" = implement ] && [ -z "$claude_wait" ] && sweep_wanted; then
   mode=sweep
 fi
 
@@ -774,7 +881,7 @@ fi
 # 寄る。新しい案を考える回を分け、間隔を長くして使用量を抑える。
 # 手順は、.claude/researcher-ideas.md と researcher-judge.md。新しい案を出すのは開発の段階だけ
 explore_last_file="$state_dir/explore-last/$name"
-if [ "$mode" = implement ] && [ "$fable" = on ] && [ "$phase" = develop ] &&
+if [ "$mode" = implement ] && [ -z "$claude_wait" ] && [ "$fable" = on ] && [ "$phase" = develop ] &&
   has_file .claude/researcher-ideas.md && has_file .claude/researcher-judge.md &&
   due "$explore_last_file" "$explore_interval"; then
   mode=explore
@@ -788,7 +895,7 @@ has_ideas() { compgen -G "$ideas_dir/*.md" > /dev/null; }
 plan_key_file="$state_dir/plan-key/$name"
 plan_last_file="$state_dir/plan-last/$name"
 plan_room=$((plan_target - $(echo "$ready" | jq length)))
-if [ "$mode" = implement ] && ! rests_with_fable plan && has_file .claude/planner.md &&
+if [ "$mode" = implement ] && [ -z "$claude_wait" ] && ! rests_with_fable plan && has_file .claude/planner.md &&
   [ "$plan_room" -gt 0 ] &&
   due "$plan_last_file" "$plan_interval"; then
   fetch_all_issues
@@ -804,8 +911,8 @@ fi
 # 起動の前に <url>/v1/models を API キー（Bearer）で叩き、200 が返れば LLM機の回にする（llm=on）。
 # 届かない・キーがない・設定が足りないときは、その回は今までどおり Opus で動かし、できごとに残す。
 # 設定がなければ何もしない（問い合わせもせず、できごとも今までと同じ）。
-# LLM機の回は Claude の枠を使わないので、週の枠・5時間の枠にかかわる関門（使用量の上限の解除待ち・平日の日中の5時間の枠・
-# 続ける回の5時間の枠・Eco と Normal の起動の間隔）をかけず、起動の時刻（pace-last）も進めない。Opus に戻した回には今までどおりかける。
+# LLM機の回は Claude の枠を使わないので、上の「Claude の回の関門」（使用量の上限の解除待ち・平日の日中の5時間の枠・
+# 続ける回の5時間の枠・Eco と Normal と保守の段階の起動の間隔）をかけず、起動の時刻（pace-last）も進めない。Opus に戻した回には今までどおりかける。
 # できごとの着手と、ログの「モデル:」の行に、その回のモデル（qwen か opus）を残す（検証の集計で分けるため）
 llm=off
 llm_label=
@@ -915,43 +1022,10 @@ llm_gate() {
   return 1
 }
 
-# 使用量の上限に当たった回が残した解除の時刻までは、どの回も Claude を起動しない（LLM機の回は待たない）。
-# 上限は全リポジトリで共有なので、ファイルもリポジトリごとに分けない
-usage_limit_file="$state_dir/usage-limit"
-if [ "$llm" != on ] && [ "$(date +%s)" -lt "$(cat "$usage_limit_file" 2>/dev/null || echo 0)" ]; then
-  sweep_note "使用量の上限の解除を待っている"
+# Claude の回を起動できないとき（上の「Claude の回の関門」）は、ここで終わる。LLM機の Engineer の回は、関門をかけずに進む
+if [ "$llm" != on ] && [ -n "$claude_wait" ]; then
+  [ "$claude_wait" = interval ] || sweep_note "$claude_wait"
   exit 0
-fi
-
-# 平日の日中は、5時間の枠が残り少なければ起動しない。対話のセッションと同じ枠を使うので、残りを本人に空ける。
-# 夜間と土日は本人が使わないので、見ない。LLM機の回は Claude の枠を使わないので、見ない
-weekday=$(date -r "$now" +%u)
-if [ "$llm" != on ] && [ "$weekday" -le 5 ] && [ "$hour" -ge "${CLAUDE_AUTO_DEV_TALK_FROM:-8}" ] &&
-  [ "${hours_used:-0}" -ge "${CLAUDE_AUTO_DEV_TALK_RESERVE:-70}" ]; then
-  sweep_note "平日の日中で、5時間の枠が残り少ない"
-  exit 0
-fi
-
-# 続ける回（1回の起動の2回目から）は、5時間の枠が残り少なければ動かさない。曜日も時間帯も問わない。
-# 続けて動かすと上限まで進み、上限に当たると対話のセッションも解除まで止まるため
-if [ "$llm" != on ] && [ "${CLAUDE_AUTO_DEV_CHAIN_INDEX:-0}" -ge 1 ] && [ "${hours_used:-0}" -ge "${CLAUDE_AUTO_DEV_BOOST_RESERVE:-70}" ]; then
-  exit 0
-fi
-
-# 速めるとき以外は、前に Claude を起動してから決まった時間がたつまで待つ（launchd の間隔が短くても、回を増やさない）。
-# 既定は、目標の近くで1時間、控えるときで2時間（呼ばれる時刻が数秒ずれても通るよう、少し短くしてある）
-# 保守の段階では、使用量によらず2時間おき（Eco と同じ間隔）。手で動かした全体の回は、本人が待っているので待たない
-# LLM機の回は、使用量による間隔（Eco・Normal）では待たない（保守の段階の間隔は、使用量によらないのでかける）
-pace_last_file="$state_dir/pace-last/$name"
-if [ -n "$sweep_once" ]; then
-  :
-elif [ "$phase" = maintain ]; then
-  due "$pace_last_file" "${CLAUDE_AUTO_DEV_MAINTAIN_INTERVAL:-6900}" || exit 0
-elif [ "$llm" != on ]; then
-  case "$pace" in
-    eco) due "$pace_last_file" "${CLAUDE_AUTO_DEV_ECO_INTERVAL:-6900}" || exit 0 ;;
-    normal) due "$pace_last_file" "${CLAUDE_AUTO_DEV_NORMAL_INTERVAL:-3300}" || exit 0 ;;
-  esac
 fi
 
 # CI で落ちた auto-dev の PR は、新しい Issue より先に、失敗したログの末尾を付けて Engineer に1回だけ直させる（CI の直しの回）。
@@ -962,15 +1036,6 @@ fi
 # 直させた回数は、PR のラベル auto-ci-fixed で覚える。印のある PR がまた落ちたら、直させずに通知して本人に回す
 # （同じ版については1回だけ知らせる。知らせた版は ci-fix-notified/<名前>/<PR の番号> に残す）。
 # ログを取れないとき（実行がまだ終わっていない、など）は、直させた回に数えず、次の起動でやり直す
-ci_failed_prs() {
-  jq -c '[.[] | . as $pr
-    | ([.comments[] | select(((.author.login // "") | test("github-actions")) and (.body | startswith("## 自動レビュー")))] | last) as $c
-    | select($c != null and ($c.body | contains("かテストが通りませんでした"))
-      and ($c.body | contains("レビューした版: `" + $pr.headRefOid + "`")))
-    | {number, title, body, branch: .headRefName, sha: .headRefOid,
-      fixed: ([.labels[].name] | index("auto-ci-fixed") != null),
-      run: ([$c.body | match("actions/runs/([0-9]+)").captures[0].string] | first // "")}]'
-}
 # 失敗した実行（$1）のログの末尾。PR の自動レビューのジョブ（review）を除き、最後のエラーの行までを
 # CLAUDE_AUTO_DEV_CI_LOG_LINES 行（既定 200）まで出す。後ろの後片付けのステップのログは、原因を読むのに要らない
 ci_log_tail() {
@@ -1011,14 +1076,14 @@ if [ "$mode" = cifix ]; then
 fi
 
 # やることがない回は Claude を起動しない（使用量を消費しない）。
-# レビュー待ちの PR が2件以上あるときも、積み上げないよう着手しない。土日は本人がマージできないので、4件まで積む。
+# レビュー待ちの PR が上限（平日は CLAUDE_AUTO_DEV_PR_MAX、既定 2 件）以上あるときも、積み上げないよう着手しない。
+# 土日は本人がマージできないので、CLAUDE_AUTO_DEV_WEEKEND_PRS（既定 4 件）まで積む。LLM機の回にもかける
+# （PR のぶつかりと、自動レビュー（Claude）の使用量を抑えるため）
 # Engineer の回は1日に CLAUDE_AUTO_DEV_DAILY_MAX 回まで（指定がなければ数えない）。Planner の回は数えない
 if [ "$mode" = implement ]; then
   [ -n "$issue" ] || exit 0
   open_prs=$(gh pr list --label auto-dev --state open --json number | jq length) || exit 1
-  pr_max=2
-  [ "$weekday" -le 5 ] || pr_max="${CLAUDE_AUTO_DEV_WEEKEND_PRS:-4}"
-  [ "$open_prs" -lt "$pr_max" ] || exit 0
+  [ "$open_prs" -lt "$(pr_limit)" ] || exit 0
   # go.mod が求める Go の版が手元の Go より新しい（GOTOOLCHAIN=local なので自分では取得しない）と、Engineer はテストを
   # 動かせずに判断待ちで止まる。原因はリポジトリ全体のものなので、Claude を起動する前に見つけて、直るまで見送る。
   # 起動した回として数えないよう、1日の回数・起動の時刻（daily・pace-last・launched）を進める前に、

@@ -167,6 +167,12 @@ make check
   - Plannerの回とAuditorの回が付けるラベル（`auto-planned`・`auto-finding`・`auto-sweep`・`auto-reviewed`・`auto-decided`・`protected`・`p2`など）がリポジトリになければ、スクリプトが作る。すでにあるラベルには触らない。`p1`は本人が使うラベルなので、必要なら手で作る
   - Issueの一覧は1000件まで取得する（`gh`の既定の30件で切ると、古いIssueが着手の候補や重複の確認から外れるため）。`CLAUDE_AUTO_DEV_ISSUE_LIMIT`で変えられる
   - `CLAUDE_AUTO_DEV_DAILY_MAX`を指定すると、Engineerの回を1日にその回数までにする（Plannerの回は数えない）。起動の回数を増やしても、使用量とレビュー待ちが増えすぎないようにするため
+  - レビュー待ちのPR（開いている`auto-dev`のPR）が上限以上あれば、Engineerの回に着手しない（LLM機の回も）。上限は平日が`CLAUDE_AUTO_DEV_PR_MAX`（既定 2）、土日は本人がマージできないので`CLAUDE_AUTO_DEV_WEEKEND_PRS`（既定 4）。PRのぶつかりと、自動レビュー（Claude）の使用量を抑えるため
+  - 起動のはじめの軽い確かめ: launchdの間隔を短く（5分など）しても重くならないよう、何もしない起動は、`gh`を2回（開いたIssueの一覧と、開いた`auto-dev`のPRの一覧）呼ぶだけで終わる。`git fetch`・使用率の取得・ほかの`gh`の呼び出しをせず、できごともログも残さない。次のどれかに当たれば、今までどおり最後まで確かめる
+    - 着手できる`auto-ready`のIssueがあり、レビュー待ちのPRが上限より少ない
+    - 前の回が途中で止まった`auto-in-progress`のIssue、前提の行がないか前提がすべて閉じた`auto-blocked`のIssue、CIで落ちて直させるか知らせる`auto-dev`のPRがある
+    - ほかの回（Planner・Auditor・Researcher・Evaluator・Tutor）を確かめる時刻。前にClaudeを起動してから下の「ペース配分」の間隔（前の回の段階で見る）がたち、前に確かめてから`CLAUDE_AUTO_DEV_ROLES_CHECK_INTERVAL`秒（既定 3300）たったとき。確かめた時刻は`~/.local/state/claude-auto-dev/roles-checked/<リポジトリ名>`に残す。Plannerの6時間などのほかの回の間隔は、確かめた先で今までどおり見るので、launchdの間隔を短くしてもほかの回は増えない
+    - 手で動かす全体の回（`CLAUDE_AUTO_DEV_SWEEP_ONCE=1`）と、Boostで続ける回は、軽い確かめをしない
   - 使用率: 週の枠と5時間の枠は、各回の出力（`rate_limit_event`）から読む。Fableの枠は、回を始めるときに`claude-usage-refresh --print`でusage APIから取る（Fableの回の出力にしか出ないので、Opusの回だけが続くと古い読みのまま止まるため）。取れなければ各回の出力から読む。取れた値は、リポジトリの名前を付けて`~/.local/state/claude-auto-dev/usage.jsonl`に1行ずつ残す（自動開発と対話のセッションの使用量を分けて数えるため）。テストなどでは`CLAUDE_AUTO_DEV_USAGE_REFRESH`で取り方を変えられる
   - 失敗したとき・何も残さずに終わったとき・時間の上限を超えたとき・前の回が途中で止まって`auto-in-progress`が残っていたときは、Issueを`needs-decision`にしてmacOSの通知で知らせる
   - 使用量の上限で止まったときは、時間がたてば解けるので、失敗として扱わない。解除の時刻を`~/.local/state/claude-auto-dev/usage-limit`に残し、上限は全リポジトリで共有なので、その時刻まではどのリポジトリの回もClaudeを起動しない。Engineerの回は、Issueを`auto-ready`に戻して、解除の時刻をコメントする。Plannerの回とAuditorの回は、Issueに何も反映せず、解除のあとに間隔を待たずにやり直す（Evaluatorの回も、解除のあとにやり直す）。ただしPlannerの回は、案をすべて書き終えた印（案の置き場所の`done`）があれば、ふつうに終わった回と同じように案をIssueにする（印がなければ`plan-failed/`に残す）
@@ -200,7 +206,8 @@ make check
     - APIキー: `security add-generic-password -s <keychain=に書いた名前> -a "$USER" -w`で入れる。Notionと同じく、`curl`の引数に入れず、設定として標準入力で渡す。`claude`にも引数ではなく環境変数で渡す
     - 起動の前に`<url>/v1/models`をBearerで叩き、200が返ればLLM機の回にする。`claude`には`ANTHROPIC_BASE_URL`・`ANTHROPIC_API_KEY`・`--model`と`ANTHROPIC_MODEL`（サブエージェントや軽い処理の`ANTHROPIC_DEFAULT_OPUS_MODEL`・`ANTHROPIC_DEFAULT_SONNET_MODEL`・`ANTHROPIC_DEFAULT_HAIKU_MODEL`・`CLAUDE_CODE_SUBAGENT_MODEL`も同じモデル）・`CLAUDE_CODE_EFFORT_LEVEL`・`CLAUDE_CODE_MAX_CONTEXT_TOKENS`を渡し、Claudeのための`FORCE_PROMPT_CACHING_5M`は渡さない
     - 届かない・キーがない・設定の必須の行が足りないときは、その回はOpus（`CLAUDE_AUTO_DEV_MODEL`）で動かし、理由をできごと（`notice`）とログに残す
-    - LLM機の回はClaudeの枠を使わないので、使用量の上限の解除待ち・平日の日中の5時間の枠・続ける回の5時間の枠・EcoとNormalの起動の間隔をかけず、起動の時刻（`pace-last`）も進めない（Claudeの回の間隔に数えない）。保守の段階の間隔と、レビュー待ちのPRの件数・1日の回数の上限は、今までどおりかける。Opusに戻した回には、どれも今までどおりかける
+    - LLM機の回はClaudeの枠を使わないので、使用量の上限の解除待ち・平日の日中の5時間の枠・続ける回の5時間の枠・EcoとNormalの起動の間隔をかけず、起動の時刻（`pace-last`）も進めない（Claudeの回の間隔に数えない）。保守の段階の2時間おきの間隔もかけない。LLM機の回を止めるのは、下の「LLM機を取り合わない」と、レビュー待ちのPRの件数の上限だけ（`CLAUDE_AUTO_DEV_DAILY_MAX`を指定したときは、1日の回数の上限もかかる）。Opusに戻した回には、どれも今までどおりかける
+    - Claudeの回が関門（上の使用量の上限・平日の日中の5時間の枠・起動の間隔）で待っている間は、Planner・Auditor・Researcher・Evaluator・Tutorの回を選ばない。選ぶと、Claudeを起動できずにその起動が終わり、LLM機のEngineerの回も動けないため。その間も、着手できるIssueがあれば、LLM機のEngineerの回が動く
     - できごとの着手（`Engineer #12（qwen）`・`PR #7: CI の失敗を直させる（qwen）`、戻したときは`（opus）`）と、ログの`モデル: qwen（<モデル名>）`の行に、その回のモデルを残す（検証の集計で分けるため）。設定がない回は今までと同じ文言
     - LLM機を取り合わない: LLM機は同時に1つの処理しか受けないので、LLM機で動かす回は、起動の前に次を確かめ、どれかに当たればその回は見送る（Opusには回さない）。見送った回は、1日の回数・起動の時刻を進めず、Issueにも触らず、理由をログ（`見送ります`）に残す。Opusに戻した回は、どれも確かめない
       - 全リポジトリで共通のロック`~/.local/state/claude-auto-dev/llm-lock`。持ち主のプロセスIDを指すシンボリックリンクで、作るのが1回の操作なので、2つのリポジトリが同時に起動しても、取れるのは1つだけ。持ち主のプロセスが死んで残っていれば外して取り直す。回が終わったら外す
