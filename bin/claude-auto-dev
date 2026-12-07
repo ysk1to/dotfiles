@@ -794,18 +794,66 @@ if [ "$mode" = implement ] && ! rests_with_fable plan && has_file .claude/planne
     [ "$(plan_key_of "$all_issues")" = "$(cat "$plan_key_file" 2>/dev/null)" ]; } || mode=plan
 fi
 
-# 使用量の上限に当たった回が残した解除の時刻までは、どの回も Claude を起動しない。
+# ---- Engineer の回を LLM機で動かす ----
+# 共通の設定ファイル engineer-llm（Git 管理外。LAN の情報を公開のリポジトリに書かないため）があれば、Engineer の回
+# （実装の回と CI の直しの回）を、Claude の代わりに LLM機のモデルで起動する。設定は1行1つで、
+# url=<LLM機の API の URL>・model=<モデル名>・keychain=<API キーを入れた Keychain の項目名>（ここまで必須）、
+# effort=<CLAUDE_CODE_EFFORT_LEVEL に渡す値>・context=<CLAUDE_CODE_MAX_CONTEXT_TOKENS に渡す値>・label=<できごとに出す名前。既定 qwen>。
+# 起動の前に <url>/v1/models を API キー（Bearer）で叩き、200 が返れば LLM機の回にする（llm=on）。
+# 届かない・キーがない・設定が足りないときは、その回は今までどおり Opus で動かし、できごとに残す。
+# 設定がなければ何もしない（問い合わせもせず、できごとも今までと同じ）。
+# LLM機の回は Claude の枠を使わないので、週の枠・5時間の枠にかかわる関門（使用量の上限の解除待ち・平日の日中の5時間の枠・
+# 続ける回の5時間の枠・Eco と Normal の起動の間隔）をかけず、起動の時刻（pace-last）も進めない。Opus に戻した回には今までどおりかける。
+# できごとの着手と、ログの「モデル:」の行に、その回のモデル（qwen か opus）を残す（検証の集計で分けるため）
+llm=off
+llm_label=
+llm_problem=
+# できごとに足す「（qwen）」など。/bin/bash（3.2）では ${var:+…} の中に全角の文字を書くと崩れるので、先に組み立てておく
+llm_note=
+llm_conf="$config_dir/engineer-llm"
+llm_value() { sed -n "s/^$1=//p" "$llm_conf" | head -n 1 | tr -d '[:space:]'; }
+if [ "$mode" = implement ] && [ -f "$llm_conf" ]; then
+  llm_url=$(llm_value url)
+  llm_url=${llm_url%/}
+  llm_model=$(llm_value model)
+  llm_keychain=$(llm_value keychain)
+  llm_effort=$(llm_value effort)
+  llm_context=$(llm_value context)
+  if [ -z "$llm_url" ] || [ -z "$llm_model" ] || [ -z "$llm_keychain" ]; then
+    llm_problem="LLM機の設定（engineer-llm）に url=・model=・keychain= のどれかがない"
+  elif ! llm_key=$(security find-generic-password -s "$llm_keychain" -w 2>/dev/null) || [ -z "$llm_key" ]; then
+    llm_problem="Keychain に LLM機の API キー（engineer-llm の keychain=）がない"
+  else
+    # キーは ps で見えないよう、curl の引数に入れずに設定として標準入力で渡す
+    llm_code=$(printf 'header = "Authorization: Bearer %s"\n' "$llm_key" |
+      curl -s -K - -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 10 "$llm_url/v1/models" 2>/dev/null)
+    if [ "$llm_code" = 200 ]; then
+      llm=on
+    else
+      llm_problem="LLM機に届かない（/v1/models が HTTP ${llm_code:-000}）"
+    fi
+  fi
+  if [ "$llm" = on ]; then
+    llm_label=$(llm_value label)
+    llm_label=${llm_label:-qwen}
+  else
+    llm_label="${CLAUDE_AUTO_DEV_MODEL:-opus}"
+  fi
+  llm_note="（${llm_label}）"
+fi
+
+# 使用量の上限に当たった回が残した解除の時刻までは、どの回も Claude を起動しない（LLM機の回は待たない）。
 # 上限は全リポジトリで共有なので、ファイルもリポジトリごとに分けない
 usage_limit_file="$state_dir/usage-limit"
-if [ "$(date +%s)" -lt "$(cat "$usage_limit_file" 2>/dev/null || echo 0)" ]; then
+if [ "$llm" != on ] && [ "$(date +%s)" -lt "$(cat "$usage_limit_file" 2>/dev/null || echo 0)" ]; then
   sweep_note "使用量の上限の解除を待っている"
   exit 0
 fi
 
 # 平日の日中は、5時間の枠が残り少なければ起動しない。対話のセッションと同じ枠を使うので、残りを本人に空ける。
-# 夜間と土日は本人が使わないので、見ない
+# 夜間と土日は本人が使わないので、見ない。LLM機の回は Claude の枠を使わないので、見ない
 weekday=$(date -r "$now" +%u)
-if [ "$weekday" -le 5 ] && [ "$hour" -ge "${CLAUDE_AUTO_DEV_TALK_FROM:-8}" ] &&
+if [ "$llm" != on ] && [ "$weekday" -le 5 ] && [ "$hour" -ge "${CLAUDE_AUTO_DEV_TALK_FROM:-8}" ] &&
   [ "${hours_used:-0}" -ge "${CLAUDE_AUTO_DEV_TALK_RESERVE:-70}" ]; then
   sweep_note "平日の日中で、5時間の枠が残り少ない"
   exit 0
@@ -813,19 +861,20 @@ fi
 
 # 続ける回（1回の起動の2回目から）は、5時間の枠が残り少なければ動かさない。曜日も時間帯も問わない。
 # 続けて動かすと上限まで進み、上限に当たると対話のセッションも解除まで止まるため
-if [ "${CLAUDE_AUTO_DEV_CHAIN_INDEX:-0}" -ge 1 ] && [ "${hours_used:-0}" -ge "${CLAUDE_AUTO_DEV_BOOST_RESERVE:-70}" ]; then
+if [ "$llm" != on ] && [ "${CLAUDE_AUTO_DEV_CHAIN_INDEX:-0}" -ge 1 ] && [ "${hours_used:-0}" -ge "${CLAUDE_AUTO_DEV_BOOST_RESERVE:-70}" ]; then
   exit 0
 fi
 
 # 速めるとき以外は、前に Claude を起動してから決まった時間がたつまで待つ（launchd の間隔が短くても、回を増やさない）。
 # 既定は、目標の近くで1時間、控えるときで2時間（呼ばれる時刻が数秒ずれても通るよう、少し短くしてある）
 # 保守の段階では、使用量によらず2時間おき（Eco と同じ間隔）。手で動かした全体の回は、本人が待っているので待たない
+# LLM機の回は、使用量による間隔（Eco・Normal）では待たない（保守の段階の間隔は、使用量によらないのでかける）
 pace_last_file="$state_dir/pace-last/$name"
 if [ -n "$sweep_once" ]; then
   :
 elif [ "$phase" = maintain ]; then
   due "$pace_last_file" "${CLAUDE_AUTO_DEV_MAINTAIN_INTERVAL:-6900}" || exit 0
-else
+elif [ "$llm" != on ]; then
   case "$pace" in
     eco) due "$pace_last_file" "${CLAUDE_AUTO_DEV_ECO_INTERVAL:-6900}" || exit 0 ;;
     normal) due "$pace_last_file" "${CLAUDE_AUTO_DEV_NORMAL_INTERVAL:-3300}" || exit 0 ;;
@@ -947,7 +996,8 @@ if [ "$mode" = tutor ]; then
   fi
 fi
 mkdir -p "$state_dir/pace-last" "$state_dir/launched"
-date +%s > "$pace_last_file"
+# LLM機の回は Claude の回の間隔に数えない
+[ "$llm" = on ] || date +%s > "$pace_last_file"
 echo $$ > "$launched_file"
 
 prepare_worktree || exit 1
@@ -978,7 +1028,7 @@ run_claude() {
     '{mode: $mode, issue: (if $mode == "implement" then $issue else null end), log: $log, stream: $stream, started_at: $at}' \
     > "$lock/run"
   case "$mode" in
-    implement) event start "Engineer #$issue" ;;
+    implement) event start "Engineer #$issue$llm_note" ;;
     plan) event start Planner ;;
     explore) event start "Researcher（${stage}）" ;;
     review) event start Auditor ;;
@@ -993,7 +1043,25 @@ run_claude() {
   # 回は数分で終わり、API の呼び出しの間もほぼ5分を超えないので、プロンプトキャッシュの保持は5分にする
   # （定額プランの既定の1時間は、書き込みが割高）。この claude にだけ渡し、対話のセッションには影響させない。
   # 外れて文脈を作り直した呼び出しは、回の終わりに数えてできごとに残す（count_rebuilds）
-  FORCE_PROMPT_CACHING_5M=1 claude -p "$prompt" \
+  # LLM機の回（上の「Engineer の回を LLM機で動かす」）は、向け先・キー・モデル・effort・文脈の長さを環境変数で渡す。
+  # サブエージェントや軽い処理も同じモデルに向ける（LLM機にはほかのモデルがないため）。キーは引数に入れない（ps で見えるため）。
+  # プロンプトキャッシュの保持の指定は Claude の API のものなので、LLM機の回には渡さない
+  if [ -n "$llm_problem" ]; then
+    echo "${llm_problem}ので、Engineer の回を ${llm_label} で動かします" >> "$log"
+    event notice "${llm_problem}ので、Engineer の回を ${llm_label} で動かす"
+  fi
+  [ -z "$llm_label" ] || echo "モデル: ${llm_label}（${model}）" >> "$log"
+  (
+    if [ "$llm" = on ]; then
+      export ANTHROPIC_BASE_URL="$llm_url" ANTHROPIC_API_KEY="$llm_key" ANTHROPIC_MODEL="$llm_model" \
+        ANTHROPIC_DEFAULT_OPUS_MODEL="$llm_model" ANTHROPIC_DEFAULT_SONNET_MODEL="$llm_model" \
+        ANTHROPIC_DEFAULT_HAIKU_MODEL="$llm_model" CLAUDE_CODE_SUBAGENT_MODEL="$llm_model"
+      [ -z "$llm_effort" ] || export CLAUDE_CODE_EFFORT_LEVEL="$llm_effort"
+      [ -z "$llm_context" ] || export CLAUDE_CODE_MAX_CONTEXT_TOKENS="$llm_context"
+    else
+      export FORCE_PROMPT_CACHING_5M=1
+    fi
+    exec claude -p "$prompt" \
     --model "$model" \
     --max-turns "${CLAUDE_AUTO_DEV_MAX_TURNS:-150}" \
     --append-system-prompt "応答、コミットメッセージ、PR と判断待ちのファイル、Issue の案、Notion と Todoist に書く文章は、すべて日本語で書く。" \
@@ -1006,8 +1074,8 @@ run_claude() {
     --settings "$settings" \
     --add-dir "${add_dirs[@]}" \
     --allowedTools "$allowed_list" \
-    --disallowedTools "$disallowed_list" \
-    > "$stream" 2>> "$log" &
+    --disallowedTools "$disallowed_list"
+  ) > "$stream" 2>> "$log" &
   claude_pid=$!
   (
     sleep "$limit" &
@@ -2727,6 +2795,8 @@ mkdir -p "$state_dir/issue" "$state_dir/pr" "$state_dir/decision"
 rm -f "$issue_file" "$pr_file" "$decision_file" "$decision_title_file"
 # Engineer の回でも、.notion・.todoist とトークンがそろっていれば、Notion と Todoist をこのスクリプトで扱う
 # （上の「Notion をスクリプトで扱う」「Todoist をスクリプトで扱う」）。MCP のコネクタがない起動でも動けるようにするため
+# Engineer の回のモデル。LLM機の回は設定のモデル、そうでなければ CLAUDE_AUTO_DEV_MODEL（既定 opus）
+engineer_model() { if [ "$llm" = on ]; then echo "$llm_model"; else echo "${CLAUDE_AUTO_DEV_MODEL:-opus}"; fi; }
 engineer_offload() {
   notion_prepare
   todoist_enable || true
@@ -2745,7 +2815,7 @@ if [ "$mode" = cifix ]; then
   }
   ensure_labels auto-ci-fixed
   gh pr edit "$ci_number" --add-label auto-ci-fixed >> "$log" 2>&1 || exit 1
-  event notice "PR #${ci_number}: CI の失敗を直させる"
+  event notice "PR #${ci_number}: CI の失敗を直させる$llm_note"
   export CLAUDE_AUTO_DEV_PR_FILE="$pr_file" CLAUDE_AUTO_DEV_DECISION_FILE="$decision_file"
   engineer_offload
   ci_where="自動開発ワークフローが作った PR #${ci_number}（ブランチ ${ci_branch}）が、CI（PR の自動レビューの Lint・テスト）で落ちた。いまの worktree はそのブランチ。"
@@ -2783,7 +2853,7 @@ $ci_log
   settings=$(sandbox_settings) ||
     ci_fail "サンドボックスの設定を組み立てられません（$name.sandbox.json を確かめてください）"
   cd "$work" || ci_fail "worktree に移動できません"
-  run_claude "${CLAUDE_AUTO_DEV_MODEL:-opus}"
+  run_claude "$(engineer_model)"
   if [ -f "$result.timeout" ]; then
     rm -f "$result.timeout"
     ci_fail "時間の上限（${limit} 秒）を超えたので止めました"
@@ -2913,7 +2983,7 @@ settings=$(sandbox_settings) ||
   fail "サンドボックスの設定を組み立てられません（$name.sandbox.json を確かめてください）"
 
 cd "$work" || fail "worktree に移動できません"
-run_claude "${CLAUDE_AUTO_DEV_MODEL:-opus}"
+run_claude "$(engineer_model)"
 if [ -f "$result.timeout" ]; then
   rm -f "$result.timeout"
   fail "時間の上限（${limit} 秒）を超えたので止めました"

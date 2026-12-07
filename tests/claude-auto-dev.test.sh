@@ -102,6 +102,7 @@ fake_bin() {
 { echo "claude pwd=$PWD"; echo "claude head=$(git rev-parse HEAD)"; printf 'claude arg=%s\n' "$@"; } >> "$FAKE_LOG"
 echo "claude run=$(cat "$CLAUDE_AUTO_DEV_STATE_DIR"/locks/*/run 2>/dev/null | tr -d '\n')" >> "$FAKE_LOG"
 echo "claude cache5m=$FORCE_PROMPT_CACHING_5M" >> "$FAKE_LOG"
+echo "claude llm-env=base:$ANTHROPIC_BASE_URL key:$ANTHROPIC_API_KEY model:$ANTHROPIC_MODEL opus:$ANTHROPIC_DEFAULT_OPUS_MODEL sonnet:$ANTHROPIC_DEFAULT_SONNET_MODEL haiku:$ANTHROPIC_DEFAULT_HAIKU_MODEL sub:$CLAUDE_CODE_SUBAGENT_MODEL effort:$CLAUDE_CODE_EFFORT_LEVEL ctx:$CLAUDE_CODE_MAX_CONTEXT_TOKENS" >> "$FAKE_LOG"
 echo "claude refs=$(cd "$CLAUDE_AUTO_DEV_STATE_DIR/refs" 2>/dev/null && find . -type f | sort | tr '\n' ' ')" >> "$FAKE_LOG"
 echo "claude notion=$(cd "$CLAUDE_AUTO_DEV_NOTION_DIR" 2>/dev/null && find . -type f | sort | tr '\n' ' ')" >> "$FAKE_LOG"
 # FAKE_NOTION_COPY があれば、起動したときの置き場の中身をそこに写す（回のあとに消されるため）
@@ -237,11 +238,17 @@ EOF
   # Todoist のトークン（todoist-api-token）は FAKE_TODOIST_TOKEN で返す
   export FAKE_TODOIST_TOKEN= FAKE_TODOIST_TASKS= FAKE_TODOIST_POSTS="$tmp/todoist-posts.jsonl"
   export FAKE_TODOIST_LIST_FAIL= FAKE_TODOIST_CLOSE_FAIL= FAKE_TODOIST_POST_FAIL= FAKE_DECISION_TITLE=
+  # LLM機の API キー（キーチェーンの名前は test-llm-key）は FAKE_LLM_KEY で返す。FAKE_LLM_DOWN があれば、LLM機に届かない
+  export FAKE_LLM_KEY= FAKE_LLM_DOWN=
+  # 手元の環境に LLM機の向け先が残っていても、テストの結果が変わらないようにする
+  unset ANTHROPIC_BASE_URL ANTHROPIC_API_KEY ANTHROPIC_MODEL ANTHROPIC_DEFAULT_OPUS_MODEL ANTHROPIC_DEFAULT_SONNET_MODEL \
+    ANTHROPIC_DEFAULT_HAIKU_MODEL CLAUDE_CODE_SUBAGENT_MODEL CLAUDE_CODE_EFFORT_LEVEL CLAUDE_CODE_MAX_CONTEXT_TOKENS
   cat > "$tmp/bin/security" <<'EOF'
 #!/bin/bash
 echo "security $*" >> "$FAKE_LOG"
 case "$*" in
   *todoist-api-token*) [ -n "$FAKE_TODOIST_TOKEN" ] || exit 44; echo "$FAKE_TODOIST_TOKEN" ;;
+  *test-llm-key*) [ -n "$FAKE_LLM_KEY" ] || exit 44; echo "$FAKE_LLM_KEY" ;;
   *) [ -n "$FAKE_NOTION_TOKEN" ] || exit 44; echo "$FAKE_NOTION_TOKEN" ;;
 esac
 EOF
@@ -268,6 +275,15 @@ while [ $# -gt 0 ]; do
 done
 # Todoist の API（api.todoist.com）。タスクの一覧は FAKE_TODOIST_TASKS（JSON。FAKE_TODOIST_LIST_FAIL があれば 500）、
 # 完了は 204（FAKE_TODOIST_CLOSE_FAIL があれば 500）、作成は送られた JSON を $FAKE_TODOIST_POSTS に残す（FAKE_TODOIST_POST_FAIL があれば 400）
+# LLM機（架空の http://llm.example.test）。/v1/models は 200 とモデルの一覧を返す。FAKE_LLM_DOWN があれば、つながらない（000）
+if [[ $url == http://llm.example.test/* ]]; then
+  echo "curl llm=$method ${url#http://llm.example.test}" >> "$FAKE_LOG"
+  echo "curl llm-auth=$(grep -cF "Authorization: Bearer $FAKE_LLM_KEY" <<< "$cfg")" >> "$FAKE_LOG"
+  if [ -n "$FAKE_LLM_DOWN" ]; then printf '000'; exit 7; fi
+  [ -z "$out" ] || echo '{"data":[{"id":"test-local-model"}]}' > "$out"
+  printf '200'
+  exit 0
+fi
 if [[ $url == https://api.todoist.com/* ]]; then
   path=${url#*/api/v1}
   echo "curl todoist=$method $path" >> "$FAKE_LOG"
@@ -4689,5 +4705,143 @@ FAKE_CI_PRS=$(ci_pr "$ci_sha" "$ci_failed_reason") FAKE_RUN_LOG="$ci_run_log" FA
 label="Todoist をスクリプトで扱う CI の直しの回"
 assert_eq "${label}、Todoist の MCP を許さない" "no" "$(has_line "$(args_after --allowedTools)" mcp__claude_ai_Todoist__complete-tasks)"
 assert_eq "${label}、Todoist の API を呼ばない" "" "$(todoist_calls)"
+
+# ---- Engineer の回を LLM機で動かす ----
+# 共通の設定ファイル engineer-llm（url=・model=・keychain=・effort=・context=）があり、LLM機に届くときは、
+# Engineer の回（実装の回と CI の直しの回）を LLM機のモデルで起動する。届かなければ Opus で動かし、できごとに残す。
+# LLM機の回には、Claude の枠にかかわる関門（ペース配分の間隔・平日の日中の5時間の枠・使用量の上限）をかけない
+enable_llm() {
+  printf '%s\n' url=http://llm.example.test model=test-local-model keychain=test-llm-key effort=high context=131072 \
+    > "$CLAUDE_AUTO_DEV_CONFIG_DIR/engineer-llm"
+  export FAKE_LLM_KEY=fake-llm-key-for-test
+}
+llm_env() { sed -n 's/^claude llm-env=//p' "$FAKE_LOG" | tail -n 1; }
+llm_calls() { sed -n 's/^curl llm=//p' "$FAKE_LOG"; }
+run_logs() { cat "$CLAUDE_AUTO_DEV_STATE_DIR"/logs/my-app-*.log 2>/dev/null; }
+
+# 設定があり、届くとき: LLM機のモデルと向け先で起動する
+setup
+enable_llm
+run
+label="LLM機に届く実装の回"
+assert_eq "${label}、LLM機に届くかを /v1/models で確かめる" "GET /v1/models" "$(llm_calls)"
+assert_eq "${label}、キーは curl の引数に入れない" "no" "$(grep '^curl arg=' "$FAKE_LOG" | grep -qF "$FAKE_LLM_KEY" && echo yes || echo no)"
+assert_eq "${label}、キーは設定（標準入力）で渡す" "curl llm-auth=1" "$(grep '^curl llm-auth=' "$FAKE_LOG")"
+assert_eq "${label}、設定のモデルで起動する" "test-local-model" "$(args_after --model)"
+assert_eq "${label}、向け先・キー・モデル・effort・文脈の長さを渡す" \
+  "base:http://llm.example.test key:fake-llm-key-for-test model:test-local-model opus:test-local-model sonnet:test-local-model haiku:test-local-model sub:test-local-model effort:high ctx:131072" "$(llm_env)"
+assert_eq "${label}、キーは claude の引数に入れない" "no" "$(grep '^claude arg=' "$FAKE_LOG" | grep -qF "$FAKE_LLM_KEY" && echo yes || echo no)"
+assert_eq "${label}、Claude のプロンプトキャッシュの指定は渡さない" "claude cache5m=" "$(grep '^claude cache5m=' "$FAKE_LOG")"
+assert_eq "${label}、できごとの着手にモデル（qwen）を残す" "yes" "$(has_line "$(events)" "my-app	start	Engineer #1（qwen）")"
+assert_eq "${label}、ログにモデルを残す" "yes" "$(run_logs | grep -q '^モデル: qwen（test-local-model）' && echo yes || echo no)"
+assert_eq "${label}、ペース配分の起動の時刻を進めない（Claude の回の間隔に数えない）" "no" "$([ -e "$(pace_last)" ] && echo yes || echo no)"
+
+# 届かないとき: Opus で起動し、できごとに残す
+setup
+enable_llm
+FAKE_LLM_DOWN=1 run
+label="LLM機に届かない実装の回"
+assert_eq "${label}、Opus で起動する" "opus" "$(args_after --model)"
+assert_eq "${label}、LLM機の向け先を渡さない" "base: key: model: opus: sonnet: haiku: sub: effort: ctx:" "$(llm_env)"
+assert_eq "${label}、プロンプトキャッシュの指定は今までどおり" "claude cache5m=1" "$(grep '^claude cache5m=' "$FAKE_LOG")"
+assert_eq "${label}、届かなかったことをできごとに残す" "yes" "$(events | grep 'notice' | grep -q 'LLM機に届かない' && echo yes || echo no)"
+assert_eq "${label}、できごとの着手にモデル（opus）を残す" "yes" "$(has_line "$(events)" "my-app	start	Engineer #1（opus）")"
+
+# キーチェーンにキーがないとき: Opus で起動する
+setup
+enable_llm
+FAKE_LLM_KEY= run
+assert_eq "LLM機のキーがなければ、Opus で起動する" "opus" "$(args_after --model)"
+assert_eq "LLM機のキーがなければ、LLM機に問い合わせない" "" "$(llm_calls)"
+
+# 設定に model= がないとき: Opus で起動する
+setup
+enable_llm
+sed -i '' '/^model=/d' "$CLAUDE_AUTO_DEV_CONFIG_DIR/engineer-llm"
+run
+assert_eq "設定に model= がなければ、Opus で起動する" "opus" "$(args_after --model)"
+
+# 設定がないとき: 今までどおり（問い合わせず、キーチェーンも読まず、できごとも変えない）
+setup
+run
+label="LLM機の設定がない実装の回"
+assert_eq "${label}、Opus で起動する" "opus" "$(args_after --model)"
+assert_eq "${label}、LLM機に問い合わせない" "" "$(llm_calls)"
+assert_eq "${label}、キーチェーンを読まない" "no" "$(grep -q '^security' "$FAKE_LOG" && echo yes || echo no)"
+assert_eq "${label}、できごとの着手は今までどおり" "yes" "$(has_line "$(events)" "my-app	start	Engineer #1")"
+
+# LLM機の回は、Eco の間隔で見送らない。Opus に戻した回は、今までどおり見送る
+setup
+enable_llm
+usage 0.1 0.7
+set_pace eco
+mkdir -p "$(dirname "$(pace_last)")" && echo $(($(date +%s) - 600)) > "$(pace_last)"
+run
+assert_eq "LLM機の回は、Eco で前の起動から10分でも起動する" "test-local-model" "$(args_after --model)"
+setup
+enable_llm
+usage 0.1 0.7
+set_pace eco
+mkdir -p "$(dirname "$(pace_last)")" && echo $(($(date +%s) - 600)) > "$(pace_last)"
+FAKE_LLM_DOWN=1 run
+assert_eq "Opus に戻した回は、Eco で前の起動から10分なら起動しない" "0" "$(claude_calls)"
+
+# LLM機の回は、目標の近く（normal）の1時間の間隔でも見送らない
+setup
+enable_llm
+usage 0.1 0.5
+mkdir -p "$(dirname "$(pace_last)")" && echo $(($(date +%s) - 600)) > "$(pace_last)"
+run
+assert_eq "LLM機の回は、normal で前の起動から10分でも起動する" "1" "$(claude_calls)"
+
+# LLM機の回は、平日の日中に5時間の枠が残り少なくても見送らない
+setup
+enable_llm
+usage 0.8 0.5
+run
+assert_eq "LLM機の回は、平日の日中に5時間の枠が残り少なくても起動する" "test-local-model" "$(args_after --model)"
+setup
+enable_llm
+usage 0.8 0.5
+FAKE_LLM_DOWN=1 run
+assert_eq "Opus に戻した回は、平日の日中に5時間の枠が残り少なければ起動しない" "0" "$(claude_calls)"
+
+# LLM機の回は、使用量の上限の解除を待たない
+setup
+enable_llm
+mkdir -p "$CLAUDE_AUTO_DEV_STATE_DIR" && echo $(($(date +%s) + 3600)) > "$CLAUDE_AUTO_DEV_STATE_DIR/usage-limit"
+run
+assert_eq "LLM機の回は、使用量の上限の解除を待たずに起動する" "test-local-model" "$(args_after --model)"
+setup
+enable_llm
+mkdir -p "$CLAUDE_AUTO_DEV_STATE_DIR" && echo $(($(date +%s) + 3600)) > "$CLAUDE_AUTO_DEV_STATE_DIR/usage-limit"
+FAKE_LLM_DOWN=1 run
+assert_eq "Opus に戻した回は、使用量の上限の解除を待つ" "0" "$(claude_calls)"
+
+# ほかの回（Planner など）は LLM機で動かさず、問い合わせもしない
+setup
+enable_llm
+enable_plan
+run
+assert_eq "Planner の回は、LLM機の設定があっても LLM機で動かさない" "no" "$(args_after --model | grep -qx test-local-model && echo yes || echo no)"
+assert_eq "Planner の回は、LLM機に問い合わせない" "" "$(llm_calls)"
+
+# CI の直しの回も、LLM機に届けば LLM機で動かし、できごとにモデルを残す
+setup
+enable_llm
+ci_sha=$(ci_branch_push)
+FAKE_CI_PRS=$(ci_pr "$ci_sha" "$ci_failed_reason") FAKE_RUN_LOG="$ci_run_log" FAKE_CLAUDE_BRANCH=auto-7-feature \
+  FAKE_CLAUDE_COMMIT=1 FAKE_DECISION_TEXT= FAKE_PR_TEXT='直した' run
+label="LLM機に届く CI の直しの回"
+assert_eq "${label}、設定のモデルで起動する" "test-local-model" "$(args_after --model)"
+assert_eq "${label}、向け先を渡す" "yes" "$(llm_env | grep -q '^base:http://llm.example.test ' && echo yes || echo no)"
+assert_eq "${label}、できごとにモデル（qwen）を残す" "yes" "$(events | grep -q 'PR #7: CI の失敗を直させる（qwen）' && echo yes || echo no)"
+setup
+enable_llm
+ci_sha=$(ci_branch_push)
+FAKE_LLM_DOWN=1 FAKE_CI_PRS=$(ci_pr "$ci_sha" "$ci_failed_reason") FAKE_RUN_LOG="$ci_run_log" FAKE_CLAUDE_BRANCH=auto-7-feature \
+  FAKE_CLAUDE_COMMIT=1 FAKE_DECISION_TEXT= FAKE_PR_TEXT='直した' run
+assert_eq "LLM機に届かない CI の直しの回は、Opus で起動する" "opus" "$(args_after --model)"
+assert_eq "LLM機に届かない CI の直しの回は、できごとにモデル（opus）を残す" "yes" "$(events | grep -q 'PR #7: CI の失敗を直させる（opus）' && echo yes || echo no)"
 
 [ "$failures" -eq 0 ] || exit 1
