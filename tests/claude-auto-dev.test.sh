@@ -57,6 +57,8 @@ setup() {
 # claude は FAKE_CLAUDE_BRANCH のブランチを作り（そのブランチで起動されたらそのまま使い）、FAKE_CLAUDE_COMMIT=1 ならコミットし、
 # FAKE_CLAUDE_DIRTY=1 ならコミットしない変更（wip.txt）を残し、
 # FAKE_PR_TEXT があれば PR のファイルに、FAKE_DECISION_TEXT があれば判断待ちのファイルに書く。
+# FAKE_NOTE_TEXT があれば note.txt に書いてコミットする。2回目からの起動では、FAKE_NOTE_TEXT_2 を note.txt に、
+# FAKE_PR_TEXT_2 を PR のファイルに書く（FAKE_PR_TEXT_2 がなければ FAKE_PR_TEXT のまま）。
 # FAKE_DECISION_TITLE があれば、判断待ちのタスクの名前のファイル（Todoist をスクリプトで扱う回だけ）に書く。
 # 起動したときに読むだけの場所（state の refs）にあったファイルを、claude refs= に残す。
 # 企画の回（CLAUDE_AUTO_DEV_PLAN_DIR がある）では、FAKE_PLAN_TEXT を FAKE_PLAN_COUNT 個の Issue のファイルに書く。
@@ -91,6 +93,7 @@ fake_bin() {
   export FAKE_SUMMARY_TEXT= FAKE_EVALUATE_EXIT= FAKE_DECISION_ISSUES= FAKE_EVAL_PRS=
   export FAKE_TUTOR_COPY= FAKE_TUTOR_TREND= FAKE_TUTOR_TOPIC= FAKE_TUTOR_EXIT= FAKE_PR_VIEW= FAKE_PR_DIFF=
   export FAKE_CI_PRS= FAKE_RUN_LOG= FAKE_RUN_LOG_FAIL=
+  export FAKE_NOTE_TEXT= FAKE_NOTE_TEXT_2= FAKE_PR_TEXT_2=
   export FAKE_SWEEP_NEW=0 FAKE_SWEEP_TEXT_2= FAKE_SWEEP_DEVLOG= FAKE_SWEEP_EXIT=
   export FAKE_SWEEP_TEXT=$'🤖 [fix] 列の名前をそろえる\nlabels: auto-ready\nkind: 1 境目の食い違い\nconfidence: high\n## 背景\n書く側と読む側で列の名前が違う'
   # 偽の claude-bot-stats。呼ばれた引数を残し、--json なら JSON を、そうでなければテキストを返す
@@ -158,7 +161,14 @@ else
   [ "$(git branch --show-current)" = "$FAKE_CLAUDE_BRANCH" ] || git switch -q -C "$FAKE_CLAUDE_BRANCH"
   if [ "$FAKE_CLAUDE_COMMIT" = 1 ]; then echo change >> README.md && git commit -qam change; fi
   [ "$FAKE_CLAUDE_DIRTY" != 1 ] || echo wip > wip.txt
-  [ -z "$FAKE_PR_TEXT" ] || printf '%s\n' "$FAKE_PR_TEXT" > "$CLAUDE_AUTO_DEV_PR_FILE"
+  # 2回目からの起動（中国語の直しの回）では、FAKE_NOTE_TEXT_2・FAKE_PR_TEXT_2 があればそちらを使う
+  note_text=$FAKE_NOTE_TEXT pr_text=$FAKE_PR_TEXT
+  if [ "$(grep -c '^claude pwd=' "$FAKE_LOG")" -gt 1 ]; then
+    note_text=$FAKE_NOTE_TEXT_2
+    [ -z "$FAKE_PR_TEXT_2" ] || pr_text=$FAKE_PR_TEXT_2
+  fi
+  if [ -n "$note_text" ]; then printf '%s\n' "$note_text" > note.txt && git add note.txt && git commit -qm note; fi
+  [ -z "$pr_text" ] || printf '%s\n' "$pr_text" > "$CLAUDE_AUTO_DEV_PR_FILE"
   [ -z "$FAKE_DECISION_TEXT" ] || printf '%s\n' "$FAKE_DECISION_TEXT" > "$CLAUDE_AUTO_DEV_DECISION_FILE"
   [ -z "$FAKE_DECISION_TITLE" ] || [ -z "$CLAUDE_AUTO_DEV_DECISION_TITLE_FILE" ] || printf '%s\n' "$FAKE_DECISION_TITLE" > "$CLAUDE_AUTO_DEV_DECISION_TITLE_FILE"
 fi
@@ -4248,6 +4258,65 @@ FAKE_CI_PRS=$(ci_pr "$ci_sha" "$ci_failed_reason") FAKE_RUN_LOG="$ci_run_log" FA
   FAKE_DECISION_TEXT= FAKE_PR_TEXT='直した' run
 assert_eq "直すコミットがなければ、失敗で終わる" "1" "$?"
 assert_eq "直すコミットがなければ、PR にコメントして本人に回す" "yes" "$(pr_comments | grep -qF 'コミットがありません' && echo yes || echo no)"
+
+# ---- PR を作る前の中国語の確かめ ----
+# Engineer の回が PR のファイルを書いたら、PR を作る前に、タイトル・本文と差分の追加された行に中国語が混ざっていないかを
+# 確かめる（bin/claude-chinese-check）。見つかったら、見つかった行を渡して Engineer に1回だけ直させる。
+# 直したあとも残っていれば、PR は作り、本文の先頭に残った行を書いて no-auto-merge を付ける
+pr_body() { sed -n 's/^gh pr create body=//p' "$FAKE_LOG"; }
+pr_labels() { sed -n 's/^gh pr create arg=//p' "$FAKE_LOG" | awk 'prev == "--label" { print } { prev = $0 }' | tr '\n' ' '; }
+call_prompt() { call_log "$1" | sed -n '/^claude arg=-p$/,/^claude arg=--/p'; }
+chinese_body=$'🤖 [fix] 一覧を直す\n## 概要\n手元では再現しなかった看不到い。\n## 確認したこと\n- テストを足した'
+clean_body=$'🤖 [fix] 一覧を直す\n## 概要\n手元では再現しなかった。\n## 確認したこと\n- テストを足した'
+
+setup
+CLAUDE_AUTO_DEV_AUTO_MERGE=1 FAKE_CLAUDE_COMMIT=1 FAKE_DECISION_TEXT= FAKE_PR_TEXT="$chinese_body" FAKE_PR_TEXT_2="$clean_body" run
+assert_eq "PR の本文に中国語が混ざっていたら、成功で終わる" "0" "$?"
+assert_eq "PR の本文に中国語が混ざっていたら、Engineer の直しの回を1回だけ起動する" "2" "$(claude_calls)"
+assert_eq "直しの回に、見つかった行を渡す" "yes" "$(call_prompt 2 | grep -qF '手元では再現しなかった看不到い。' && echo yes || echo no)"
+assert_eq "直しの回に、PR のファイルの場所を伝える" "yes" "$(call_prompt 2 | grep -qF "$CLAUDE_AUTO_DEV_STATE_DIR/pr/my-app.md" && echo yes || echo no)"
+assert_eq "直したら、直した本文で PR を作る" "## 概要
+手元では再現しなかった。
+## 確認したこと
+- テストを足した" "$(pr_body)"
+assert_eq "直せたら、no-auto-merge を付けない" "auto-dev " "$(pr_labels)"
+assert_eq "できごとに、見つかった行の数を残す" "yes" "$(events | grep -F 'notice' | grep -qF '#1: PR に中国語が混ざっていた（1 行）' && echo yes || echo no)"
+assert_eq "直しの回は、Engineer の着手のできごとを重ねない（claude-bot-stats が1回として数えるため）" "1" "$(events | grep -c '	start	Engineer #1')"
+assert_eq "できごとに、直せたことを残す" "yes" "$(events | grep -F 'notice' | grep -qF '#1: 中国語の混ざりを直した' && echo yes || echo no)"
+
+# 直したあとも残っていたら、もう直させずに PR を作り、本文の先頭に残った行を書いて no-auto-merge を付ける
+setup
+CLAUDE_AUTO_DEV_AUTO_MERGE=1 FAKE_CLAUDE_COMMIT=1 FAKE_DECISION_TEXT= FAKE_PR_TEXT="$chinese_body" run
+assert_eq "直しても残っていたら、成功で終わる" "0" "$?"
+assert_eq "直しても残っていたら、もう直させない" "2" "$(claude_calls)"
+assert_eq "直しても残っていたら、PR は作る" "1" "$(grep -c '^gh pr create arg=--title$' "$FAKE_LOG")"
+assert_eq "直しても残っていたら、no-auto-merge を付ける" "auto-dev no-auto-merge " "$(pr_labels)"
+assert_eq "直しても残っていたら、本文の先頭に知らせを書く" "yes" "$(pr_body | head -n 1 | grep -qF '中国語' && echo yes || echo no)"
+assert_eq "直しても残っていたら、本文の先頭に残った行を書く" "yes" "$(pr_body | awk '/^## 概要$/ { exit } { print }' | grep -qF '手元では再現しなかった看不到い。' && echo yes || echo no)"
+assert_eq "直しても残っていたら、元の本文も残す" "yes" "$(pr_body | grep -qxF '## 確認したこと' && echo yes || echo no)"
+assert_eq "できごとに、直せなかったことを残す" "yes" "$(events | grep -F 'notice' | grep -qF '#1: 中国語の混ざりが残った（1 行）' && echo yes || echo no)"
+
+# no-auto-merge を既定で付ける間（慣らしの期間）は、重ねて付けない
+setup
+FAKE_CLAUDE_COMMIT=1 FAKE_DECISION_TEXT= FAKE_PR_TEXT="$chinese_body" run
+assert_eq "慣らしの期間は、no-auto-merge を重ねて付けない" "auto-dev no-auto-merge " "$(pr_labels)"
+
+# 差分の追加された行（コメント・文字列を含む）に混ざっていても直させ、どのファイルの行かを渡す
+setup
+FAKE_CLAUDE_COMMIT=1 FAKE_DECISION_TEXT= FAKE_PR_TEXT="$clean_body" FAKE_NOTE_TEXT='# 这个は消す' FAKE_NOTE_TEXT_2='# これは消す' run
+assert_eq "差分の追加された行に中国語が混ざっていたら、直しの回を起動する" "2" "$(claude_calls)"
+assert_eq "直しの回に、差分のファイルと行を渡す" "yes" "$(call_prompt 2 | grep -F 'note.txt' | grep -qF '这个は消す' && echo yes || echo no)"
+assert_eq "差分を直したら、直した版を push する" "# これは消す" "$(git -C "$tmp/origin.git" show auto-1-test:note.txt)"
+assert_eq "差分を直したら、本文はそのまま" "no" "$(pr_body | grep -qF '中国語' && echo yes || echo no)"
+
+# 日本語だけの本文（漢字の多いものを含む）では、直しの回を起動しない
+setup
+FAKE_CLAUDE_COMMIT=1 FAKE_DECISION_TEXT= FAKE_NOTE_TEXT='対応する時間を個別に設定し、説明書の内容を実際に確認した。' \
+  FAKE_PR_TEXT=$'🤖 [fix] 為替の表示を直す\n## 概要\n対応する時間を個別に設定し、説明の所以と需要を実際に確認した。没頭して会計の数字を来月まで据え置く。' run
+assert_eq "日本語だけなら、直しの回を起動しない" "1" "$(claude_calls)"
+assert_eq "日本語だけなら、中国語のできごとを残さない" "no" "$(events | grep -qF '中国語' && echo yes || echo no)"
+assert_eq "日本語だけなら、本文はそのまま" "## 概要
+対応する時間を個別に設定し、説明の所以と需要を実際に確認した。没頭して会計の数字を来月まで据え置く。" "$(pr_body)"
 
 # ---- Auditor の全体の回 ----
 # .claude/auditor.md があるリポジトリでは、毎日の Auditor の回とは別に、差分を使わずにデフォルトブランチの全体を読む
