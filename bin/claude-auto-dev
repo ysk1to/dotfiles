@@ -111,6 +111,8 @@ on_exit() {
   # Notion をスクリプトで扱う回（下の「Notion をスクリプトで扱う」）は、Claude が書いた開発ログを、どう終わっても送る
   [ "${notion:-off}" != on ] || notion_send_devlogs
   [ "$work_created" = no ] || cleanup
+  # LLM機のロック（下の「LLM機を取り合わない」）は、この回が取ったときだけ外す
+  [ "${llm_locked:-no}" = no ] || rm -f "$llm_lock"
   rm -rf "$state_dir/refs/$name" "$lock"
 }
 trap on_exit EXIT
@@ -842,6 +844,77 @@ if [ "$mode" = implement ] && [ -f "$llm_conf" ]; then
   llm_note="（${llm_label}）"
 fi
 
+# ---- LLM機を取り合わない ----
+# LLM機は同時に1つの処理しか受けない（メモリの都合で並列の枠が1つ）。重なると LLM機の中で待たされ、時間切れや遅れが起きる。
+# そこで LLM機で動かす回（llm=on）は、起動の前に次を確かめ、どれかに当たればその回は見送る（Opus には回さない）。
+# 見送った回は起動した回として数えないよう、1日の回数・起動の時刻を進める前、Issue に触る前に確かめる。
+# - 全リポジトリで共通のロック（state の llm-lock）。中身は持ち主のプロセス ID を指すシンボリックリンクで、作るのが1回の操作なので、
+#   同時に起動しても取れるのは1つだけ。持ち主のプロセスが死んでいれば外して取り直す。回が終わったら外す（on_exit）
+# - engineer-llm の quiet=<HH:MM>-<HH:MM>（ほかの処理が LLM機を使う時間帯。終わりの時刻は含まない。日をまたいでよい。複数の行に書ける）。
+#   始まる前に起動した回と重ならないよう、始まりは、ほかの処理の開始より Engineer の回の長さぶん早めに書く
+# - engineer-llm の extract_lock=<ディレクトリの絶対パス>（ほかの処理が動いている間だけあるロック。中の pid のプロセスが生きていれば動いているとみなす）。
+#   ほかの処理の側のロックには触らない（持ち主のプロセスが死んで残っていても、動いていないとみなすだけ）
+# Opus に戻した回は LLM機を使わないので、どれも確かめない
+llm_lock="$state_dir/llm-lock"
+llm_locked=no
+llm_minutes() { echo $((10#${1%%:*} * 60 + 10#${1##*:})); }
+# LLM機をほかの処理が使っているなら、理由を出して 0 を返す。quiet= の書き方が違えば、理由を出して 2 を返す
+llm_busy() {
+  local cur range from to holder
+  cur=$(llm_minutes "$(date -r "$now" +%H:%M)")
+  while IFS= read -r range; do
+    range=$(tr -d '[:space:]' <<< "$range")
+    if ! [[ $range =~ ^([0-9]{1,2}:[0-5][0-9])-([0-9]{1,2}:[0-5][0-9])$ ]]; then
+      echo "LLM機の設定（engineer-llm）の quiet= の書き方が違う（${range}。例: quiet=03:00-05:00）"
+      return 2
+    fi
+    from=$(llm_minutes "${BASH_REMATCH[1]}")
+    to=$(llm_minutes "${BASH_REMATCH[2]}")
+    if { [ "$from" -le "$to" ] && [ "$cur" -ge "$from" ] && [ "$cur" -lt "$to" ]; } ||
+      { [ "$from" -gt "$to" ] && { [ "$cur" -ge "$from" ] || [ "$cur" -lt "$to" ]; }; }; then
+      echo "LLM機をほかの処理が使う時間帯（quiet=${range}）"
+      return 0
+    fi
+  done < <(sed -n 's/^quiet=//p' "$llm_conf")
+  holder=$(sed -n 's/^extract_lock=//p' "$llm_conf" | head -n 1 | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+  if [ -n "$holder" ] && [ -d "$holder" ] && kill -0 "$(cat "$holder/pid" 2>/dev/null)" 2>/dev/null; then
+    echo "LLM機をほかの処理が使っている（extract_lock= のプロセスが動いている）"
+    return 0
+  fi
+  return 1
+}
+# 全リポジトリで共通の LLM機のロックを取る。ほかの回が持っていれば 1 を返す（llm_locked を変えるので、サブシェルで呼ばない）
+llm_take_lock() {
+  local owner
+  mkdir -p "$state_dir"
+  if ! ln -s "$$" "$llm_lock" 2>/dev/null; then
+    owner=$(readlink "$llm_lock" 2>/dev/null)
+    [ -z "$owner" ] || ! kill -0 "$owner" 2>/dev/null || return 1
+    # 持ち主のプロセスが死んで残ったロック。まだ同じ持ち主を指していれば外して取り直す
+    # （ほかの回が先に取り直していれば、そのロックは外さずに見送る）
+    [ "$(readlink "$llm_lock" 2>/dev/null)" = "$owner" ] && rm -f "$llm_lock"
+    ln -s "$$" "$llm_lock" 2>/dev/null || return 1
+  fi
+  llm_locked=yes
+}
+# LLM機の回を起動してよければ 0 を返す。見送るときは理由をログに残して 1 を返す
+llm_gate() {
+  local why code
+  [ "$llm" = on ] || return 0
+  why=$(llm_busy)
+  code=$?
+  [ "$code" -ne 2 ] || notify_once_a_day llm-quiet "の LLM機の設定が違う" "$why"
+  if [ "$code" -eq 1 ] && ! llm_take_lock; then
+    why="ほかの LLM機の回が動いている"
+    code=0
+  fi
+  if [ "$code" -eq 1 ]; then
+    return 0
+  fi
+  echo "${why}ので、LLM機の Engineer の回を見送ります" >> "$log"
+  return 1
+}
+
 # 使用量の上限に当たった回が残した解除の時刻までは、どの回も Claude を起動しない（LLM機の回は待たない）。
 # 上限は全リポジトリで共有なので、ファイルもリポジトリごとに分けない
 usage_limit_file="$state_dir/usage-limit"
@@ -934,6 +1007,7 @@ fi
 # CI の直しの回も、Engineer の手順（engineer スキルと .claude/engineer.md）で動かす。スキルがなければ、PR に触る前に止める
 if [ "$mode" = cifix ]; then
   use_role_procedure engineer "が失敗" "PR #${ci_number}: " || exit 1
+  llm_gate || exit 0
 fi
 
 # やることがない回は Claude を起動しない（使用量を消費しない）。
@@ -957,6 +1031,7 @@ if [ "$mode" = implement ]; then
       exit 0
     fi
   fi
+  llm_gate || exit 0
   if [ -n "$CLAUDE_AUTO_DEV_DAILY_MAX" ]; then
     daily_file="$state_dir/daily/$name"
     today=$(date +%Y-%m-%d)
