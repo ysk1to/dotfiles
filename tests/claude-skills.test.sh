@@ -99,6 +99,10 @@ assert_notion() {
 }
 assert_notion claude/skills/planner/SKILL.md 1
 assert_notion claude/skills/auditor/SKILL.md 1
+assert_notion claude/skills/engineer/SKILL.md 1
+# Engineer は、起動スクリプトが Todoist を扱う回（「Todoist は MCP では使えない」とある回）は、タスクを作らずに名前をファイルに書く
+assert_eq "engineer に、起動スクリプトが Todoist を扱うときの書き方がある" "1" \
+  "$(grep -c '^- \*\*「Todoist は MCP では使えない」とあるとき\*\*.*決めてほしいこと」を1行で、プロンプトで渡されたファイルに書く' claude/skills/engineer/SKILL.md)"
 assert_notion claude/skills/researcher/judge.md 1
 # 案を出す段は開発ログを書かない（審査の段がまとめて書く）
 assert_notion claude/skills/researcher/ideas.md 0
