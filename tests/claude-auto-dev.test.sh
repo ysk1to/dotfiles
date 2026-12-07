@@ -102,6 +102,7 @@ fake_bin() {
 { echo "claude pwd=$PWD"; echo "claude head=$(git rev-parse HEAD)"; printf 'claude arg=%s\n' "$@"; } >> "$FAKE_LOG"
 echo "claude run=$(cat "$CLAUDE_AUTO_DEV_STATE_DIR"/locks/*/run 2>/dev/null | tr -d '\n')" >> "$FAKE_LOG"
 echo "claude cache5m=$FORCE_PROMPT_CACHING_5M" >> "$FAKE_LOG"
+echo "claude llm-lock=$(readlink "$CLAUDE_AUTO_DEV_STATE_DIR/llm-lock" 2>/dev/null)" >> "$FAKE_LOG"
 echo "claude llm-env=base:$ANTHROPIC_BASE_URL key:$ANTHROPIC_API_KEY model:$ANTHROPIC_MODEL opus:$ANTHROPIC_DEFAULT_OPUS_MODEL sonnet:$ANTHROPIC_DEFAULT_SONNET_MODEL haiku:$ANTHROPIC_DEFAULT_HAIKU_MODEL sub:$CLAUDE_CODE_SUBAGENT_MODEL effort:$CLAUDE_CODE_EFFORT_LEVEL ctx:$CLAUDE_CODE_MAX_CONTEXT_TOKENS" >> "$FAKE_LOG"
 echo "claude refs=$(cd "$CLAUDE_AUTO_DEV_STATE_DIR/refs" 2>/dev/null && find . -type f | sort | tr '\n' ' ')" >> "$FAKE_LOG"
 echo "claude notion=$(cd "$CLAUDE_AUTO_DEV_NOTION_DIR" 2>/dev/null && find . -type f | sort | tr '\n' ' ')" >> "$FAKE_LOG"
@@ -4843,5 +4844,176 @@ FAKE_LLM_DOWN=1 FAKE_CI_PRS=$(ci_pr "$ci_sha" "$ci_failed_reason") FAKE_RUN_LOG=
   FAKE_CLAUDE_COMMIT=1 FAKE_DECISION_TEXT= FAKE_PR_TEXT='直した' run
 assert_eq "LLM機に届かない CI の直しの回は、Opus で起動する" "opus" "$(args_after --model)"
 assert_eq "LLM機に届かない CI の直しの回は、できごとにモデル（opus）を残す" "yes" "$(events | grep -q 'PR #7: CI の失敗を直させる（opus）' && echo yes || echo no)"
+
+
+# ---- LLM機を取り合わない ----
+# LLM機は同時の枠が1つなので、LLM機で動かす Engineer の回は、全リポジトリで共通のロック（state の llm-lock）が取れたときだけ起動する。
+# 取れなければ、その回は見送る（Opus には回さない）。engineer-llm の quiet=<開始>-<終了>（時刻）の間と、
+# extract_lock=<ディレクトリ>（中の pid のプロセスが生きている間）も、LLM機をほかの処理が使うとみなして見送る
+llm_lock_path() { echo "$CLAUDE_AUTO_DEV_STATE_DIR/llm-lock"; }
+hold_llm_lock() { mkdir -p "$CLAUDE_AUTO_DEV_STATE_DIR" && ln -s "$1" "$(llm_lock_path)"; }
+llm_skipped() { run_logs | grep -q 'LLM機' && run_logs | grep -q '見送ります' && echo yes || echo no; }
+
+# ほかのリポジトリの LLM機の回が動いているときは、起動せず、Opus にも回さない
+setup
+enable_llm
+/bin/sleep 30 &
+holder=$!
+hold_llm_lock "$holder"
+run
+label="ほかの LLM機の回が動いている実装の回"
+assert_eq "${label}、起動しない（Opus にも回さない）" "0" "$(claude_calls)"
+assert_eq "${label}、Issue に触らない" "" "$(issue_edits)"
+assert_eq "${label}、見送った理由をログに残す" "yes" "$(llm_skipped)"
+assert_eq "${label}、ほかの回のロックを消さない" "$holder" "$(readlink "$(llm_lock_path)")"
+kill "$holder" 2>/dev/null
+wait "$holder" 2>/dev/null
+
+# ロックを持っていたプロセスが死んでいれば、ロックを外して起動する。終わったらロックを残さない
+setup
+enable_llm
+/bin/sleep 0 &
+dead=$!
+wait "$dead"
+hold_llm_lock "$dead"
+run
+label="死んだプロセスの LLM機のロックが残っている実装の回"
+assert_eq "${label}、LLM機のモデルで起動する" "test-local-model" "$(args_after --model)"
+assert_eq "${label}、終わったらロックを残さない" "no" "$([ -L "$(llm_lock_path)" ] || [ -e "$(llm_lock_path)" ] && echo yes || echo no)"
+
+# LLM機の回は、動いている間ロックを持ち、終わったら外す
+setup
+enable_llm
+run
+assert_eq "LLM機の回は、動いている間 LLM機のロックを持つ" "yes" "$(grep -Eq '^claude llm-lock=[0-9]+$' "$FAKE_LOG" && echo yes || echo no)"
+assert_eq "LLM機の回は、終わったら LLM機のロックを外す" "no" "$([ -L "$(llm_lock_path)" ] && echo yes || echo no)"
+
+# Opus に戻した回は LLM機を使わないので、ロックを見ずに起動し、ロックも取らない
+setup
+enable_llm
+/bin/sleep 30 &
+holder=$!
+hold_llm_lock "$holder"
+FAKE_LLM_DOWN=1 run
+assert_eq "Opus に戻した回は、LLM機のロックがあっても起動する" "opus" "$(args_after --model)"
+assert_eq "Opus に戻した回は、ほかの回の LLM機のロックを消さない" "$holder" "$(readlink "$(llm_lock_path)")"
+kill "$holder" 2>/dev/null
+wait "$holder" 2>/dev/null
+
+# 2つのリポジトリで同時に起動しようとしても、LLM機の回は1つだけ動く
+setup
+enable_llm
+git clone -q "$tmp/origin.git" "$tmp/other-app"
+cp "$CLAUDE_AUTO_DEV_CONFIG_DIR/my-app.md" "$CLAUDE_AUTO_DEV_CONFIG_DIR/other-app.md"
+FAKE_CLAUDE_SLEEP=3 "$bin/claude-auto-dev" "$repo" >/dev/null 2>&1 &
+first=$!
+i=0
+while [ ! -L "$(llm_lock_path)" ] && [ "$i" -lt 100 ]; do /bin/sleep 0.1; i=$((i + 1)); done
+"$bin/claude-auto-dev" "$tmp/other-app" >/dev/null 2>&1
+wait "$first"
+assert_eq "2つのリポジトリで同時に起動しようとしても、LLM機の回は1つだけ動く" "1" "$(claude_calls)"
+assert_eq "あとから起動しようとしたリポジトリの回は、見送った理由をログに残す" "yes" \
+  "$(grep -l '見送ります' "$CLAUDE_AUTO_DEV_STATE_DIR"/logs/other-app-*.log >/dev/null 2>&1 && echo yes || echo no)"
+
+# CI の直しの回も、ほかの LLM機の回が動いていれば起動しない
+setup
+enable_llm
+/bin/sleep 30 &
+holder=$!
+hold_llm_lock "$holder"
+ci_sha=$(ci_branch_push)
+FAKE_CI_PRS=$(ci_pr "$ci_sha" "$ci_failed_reason") FAKE_RUN_LOG="$ci_run_log" FAKE_CLAUDE_BRANCH=auto-7-feature \
+  FAKE_CLAUDE_COMMIT=1 FAKE_DECISION_TEXT= FAKE_PR_TEXT='直した' run
+assert_eq "CI の直しの回も、ほかの LLM機の回が動いていれば起動しない" "0" "$(claude_calls)"
+kill "$holder" 2>/dev/null
+wait "$holder" 2>/dev/null
+
+# quiet= の時間帯は、LLM機の回を起動しない（終わりの時刻ちょうどからは起動する）
+setup
+enable_llm
+echo quiet=04:00-05:00 >> "$CLAUDE_AUTO_DEV_CONFIG_DIR/engineer-llm"
+CLAUDE_AUTO_DEV_NOW=$(at '2026-11-18 04:30') run
+label="quiet= の時間帯の実装の回"
+assert_eq "${label}、起動しない（Opus にも回さない）" "0" "$(claude_calls)"
+assert_eq "${label}、見送った理由をログに残す" "yes" "$(llm_skipped)"
+assert_eq "${label}、LLM機のロックを残さない" "no" "$([ -L "$(llm_lock_path)" ] && echo yes || echo no)"
+setup
+enable_llm
+echo quiet=04:00-05:00 >> "$CLAUDE_AUTO_DEV_CONFIG_DIR/engineer-llm"
+CLAUDE_AUTO_DEV_NOW=$(at '2026-11-18 05:00') run
+assert_eq "quiet= の終わりの時刻からは、LLM機の回を起動する" "test-local-model" "$(args_after --model)"
+setup
+enable_llm
+echo quiet=04:00-05:00 >> "$CLAUDE_AUTO_DEV_CONFIG_DIR/engineer-llm"
+CLAUDE_AUTO_DEV_NOW=$(at '2026-11-18 03:59') run
+assert_eq "quiet= の始まりの前は、LLM機の回を起動する" "test-local-model" "$(args_after --model)"
+
+# 日をまたぐ quiet=（23:30-00:30）も効く。quiet= は複数の行に書ける
+setup
+enable_llm
+printf '%s\n' quiet=12:00-12:10 quiet=23:30-00:30 >> "$CLAUDE_AUTO_DEV_CONFIG_DIR/engineer-llm"
+CLAUDE_AUTO_DEV_NOW=$(at '2026-11-18 00:10') run
+assert_eq "日をまたぐ quiet= の間は、LLM機の回を起動しない" "0" "$(claude_calls)"
+setup
+enable_llm
+printf '%s\n' quiet=12:00-12:10 quiet=23:30-00:30 >> "$CLAUDE_AUTO_DEV_CONFIG_DIR/engineer-llm"
+CLAUDE_AUTO_DEV_NOW=$(at '2026-11-18 12:05') run
+assert_eq "2行目より前の quiet= の間も、LLM機の回を起動しない" "0" "$(claude_calls)"
+setup
+enable_llm
+printf '%s\n' quiet=12:00-12:10 quiet=23:30-00:30 >> "$CLAUDE_AUTO_DEV_CONFIG_DIR/engineer-llm"
+CLAUDE_AUTO_DEV_NOW=$(at '2026-11-18 01:00') run
+assert_eq "日をまたぐ quiet= の外は、LLM機の回を起動する" "test-local-model" "$(args_after --model)"
+
+# quiet= の書き方が違うときは、LLM機の回を見送り、知らせる（どの時間帯を避けたいのかわからないため）
+setup
+enable_llm
+echo quiet=4時から5時 >> "$CLAUDE_AUTO_DEV_CONFIG_DIR/engineer-llm"
+run
+assert_eq "quiet= の書き方が違えば、LLM機の回を起動しない" "0" "$(claude_calls)"
+assert_eq "quiet= の書き方が違えば、知らせる" "yes" "$(grep -q '^osascript' "$FAKE_LOG" && echo yes || echo no)"
+
+# Opus に戻した回は、quiet= の間でも今までどおり起動する
+setup
+enable_llm
+echo quiet=11:00-13:00 >> "$CLAUDE_AUTO_DEV_CONFIG_DIR/engineer-llm"
+FAKE_LLM_DOWN=1 run
+assert_eq "Opus に戻した回は、quiet= の間でも起動する" "opus" "$(args_after --model)"
+
+# extract_lock= のディレクトリの pid のプロセスが生きている間は、LLM機の回を起動しない
+setup
+enable_llm
+mkdir -p "$tmp/extract/.lock"
+echo "extract_lock=$tmp/extract/.lock" >> "$CLAUDE_AUTO_DEV_CONFIG_DIR/engineer-llm"
+/bin/sleep 30 &
+holder=$!
+echo "$holder" > "$tmp/extract/.lock/pid"
+run
+label="抽出のロックがあり、抽出が動いている実装の回"
+assert_eq "${label}、起動しない（Opus にも回さない）" "0" "$(claude_calls)"
+assert_eq "${label}、見送った理由をログに残す" "yes" "$(llm_skipped)"
+assert_eq "${label}、抽出のロックに触らない" "$holder" "$(cat "$tmp/extract/.lock/pid")"
+kill "$holder" 2>/dev/null
+wait "$holder" 2>/dev/null
+
+# 抽出のロックが残っていても、pid のプロセスが死んでいれば起動する。抽出の側のロックは消さない
+setup
+enable_llm
+mkdir -p "$tmp/extract/.lock"
+echo "extract_lock=$tmp/extract/.lock" >> "$CLAUDE_AUTO_DEV_CONFIG_DIR/engineer-llm"
+/bin/sleep 0 &
+dead=$!
+wait "$dead"
+echo "$dead" > "$tmp/extract/.lock/pid"
+run
+assert_eq "抽出のロックの pid が死んでいれば、LLM機の回を起動する" "test-local-model" "$(args_after --model)"
+assert_eq "抽出のロックが残っていても、抽出の側のロックは消さない" "yes" "$([ -d "$tmp/extract/.lock" ] && echo yes || echo no)"
+
+# 抽出のロックがなければ起動する
+setup
+enable_llm
+echo "extract_lock=$tmp/extract/.lock" >> "$CLAUDE_AUTO_DEV_CONFIG_DIR/engineer-llm"
+run
+assert_eq "抽出のロックがなければ、LLM機の回を起動する" "test-local-model" "$(args_after --model)"
 
 [ "$failures" -eq 0 ] || exit 1
