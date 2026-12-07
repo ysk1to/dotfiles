@@ -204,7 +204,7 @@ due() { [ $(($(date +%s) - $(cat "$1" 2>/dev/null || echo 0))) -ge "$2" ]; }
 ci_failed_prs() {
   jq -c '[.[] | . as $pr
     | ([.comments[] | select(((.author.login // "") | test("github-actions")) and (.body | startswith("## 自動レビュー")))] | last) as $c
-    | select($c != null and ($c.body | contains("かテストが通りませんでした"))
+    | select($c != null and ($c.body | contains("テストが通りませんでした"))
       and ($c.body | contains("レビューした版: `" + $pr.headRefOid + "`")))
     | {number, title, body, branch: .headRefName, sha: .headRefOid,
       fixed: ([.labels[].name] | index("auto-ci-fixed") != null),
@@ -1045,7 +1045,7 @@ fi
 # CI で落ちた auto-dev の PR は、新しい Issue より先に、失敗したログの末尾を付けて Engineer に1回だけ直させる（CI の直しの回）。
 # 落ちたかは、PR の checks ではなく、最後の自動レビューのコメント（github-actions が書く「## 自動レビュー」）で見る。
 # pr-review.yml の Lint・テストのステップは continue-on-error なので、テストが落ちても checks は通って見えるため。
-# コメントの理由が「〜かテストが通りませんでした」で、「レビューした版」がいまの PR の先頭のときだけ落ちたとみなす
+# コメントの理由に「テストが通りませんでした」があり（前に「Lint か」「フォーマットか」が付くかはリポジトリによる）、「レビューした版」がいまの PR の先頭のときだけ落ちたとみなす
 # （直して push したあと、レビューが終わるまでは、前の版の結果で動かない）。
 # 直させた回数は、PR のラベル auto-ci-fixed で覚える。印のある PR がまた落ちたら、直させずに通知して本人に回す
 # （同じ版については1回だけ知らせる。知らせた版は ci-fix-notified/<名前>/<PR の番号> に残す）。

@@ -4259,6 +4259,13 @@ FAKE_CI_PRS=$(ci_pr "$ci_sha" "$ci_failed_reason") FAKE_RUN_LOG="$ci_run_log" FA
 assert_eq "直すコミットがなければ、失敗で終わる" "1" "$?"
 assert_eq "直すコミットがなければ、PR にコメントして本人に回す" "yes" "$(pr_comments | grep -qF 'コミットがありません' && echo yes || echo no)"
 
+# リポジトリによっては、レビューの理由に「Lint か」「フォーマットか」が付かず「テストが通りませんでした」だけになる。それでも直させる
+setup
+ci_sha=$(ci_branch_push)
+FAKE_CI_PRS=$(ci_pr "$ci_sha" 'テストが通りませんでした（[実行ログ](https://github.com/me/my-app/actions/runs/555)）') \
+  FAKE_RUN_LOG="$ci_run_log" FAKE_CLAUDE_BRANCH=auto-7-feature FAKE_CLAUDE_COMMIT=1 FAKE_DECISION_TEXT= FAKE_PR_TEXT='直した' run
+assert_eq "理由が「テストが通りませんでした」だけでも、CI で落ちた PR を直させる" "$ci_sha" "$(claude_head)"
+
 # ---- PR を作る前の中国語の確かめ ----
 # Engineer の回が PR のファイルを書いたら、PR を作る前に、タイトル・本文と差分の追加された行に中国語が混ざっていないかを
 # 確かめる（bin/claude-chinese-check）。見つかったら、見つかった行を渡して Engineer に1回だけ直させる。
