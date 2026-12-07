@@ -54,6 +54,7 @@ setup() {
 # claude は FAKE_CLAUDE_BRANCH のブランチを作り（そのブランチで起動されたらそのまま使い）、FAKE_CLAUDE_COMMIT=1 ならコミットし、
 # FAKE_CLAUDE_DIRTY=1 ならコミットしない変更（wip.txt）を残し、
 # FAKE_PR_TEXT があれば PR のファイルに、FAKE_DECISION_TEXT があれば判断待ちのファイルに書く。
+# FAKE_DECISION_TITLE があれば、判断待ちのタスクの名前のファイル（Todoist をスクリプトで扱う回だけ）に書く。
 # 起動したときに読むだけの場所（state の refs）にあったファイルを、claude refs= に残す。
 # 企画の回（CLAUDE_AUTO_DEV_PLAN_DIR がある）では、FAKE_PLAN_TEXT を FAKE_PLAN_COUNT 個の Issue のファイルに書く。
 # FAKE_PLAN_DONE があれば、書き終えの印（done）も置く。
@@ -154,6 +155,7 @@ else
   [ "$FAKE_CLAUDE_DIRTY" != 1 ] || echo wip > wip.txt
   [ -z "$FAKE_PR_TEXT" ] || printf '%s\n' "$FAKE_PR_TEXT" > "$CLAUDE_AUTO_DEV_PR_FILE"
   [ -z "$FAKE_DECISION_TEXT" ] || printf '%s\n' "$FAKE_DECISION_TEXT" > "$CLAUDE_AUTO_DEV_DECISION_FILE"
+  [ -z "$FAKE_DECISION_TITLE" ] || [ -z "$CLAUDE_AUTO_DEV_DECISION_TITLE_FILE" ] || printf '%s\n' "$FAKE_DECISION_TITLE" > "$CLAUDE_AUTO_DEV_DECISION_TITLE_FILE"
 fi
 [ -z "$FAKE_CLAUDE_SLEEP" ] || sleep "$FAKE_CLAUDE_SLEEP"
 echo '{"type":"system","subtype":"init"}'
@@ -232,11 +234,16 @@ EOF
   # 手元の Keychain の本物のトークンを、テストで使わないようにする
   export FAKE_NOTION_TOKEN= FAKE_NOTION_DIR="$tmp/notion" FAKE_NOTION_POSTS="$tmp/notion-posts.jsonl"
   export FAKE_NOTION_QUERY_FAIL= FAKE_NOTION_POST_FAIL= FAKE_DEVLOG_TEXT= FAKE_NOTION_COPY=
+  # Todoist のトークン（todoist-api-token）は FAKE_TODOIST_TOKEN で返す
+  export FAKE_TODOIST_TOKEN= FAKE_TODOIST_TASKS= FAKE_TODOIST_POSTS="$tmp/todoist-posts.jsonl"
+  export FAKE_TODOIST_LIST_FAIL= FAKE_TODOIST_CLOSE_FAIL= FAKE_TODOIST_POST_FAIL= FAKE_DECISION_TITLE=
   cat > "$tmp/bin/security" <<'EOF'
 #!/bin/bash
 echo "security $*" >> "$FAKE_LOG"
-[ -n "$FAKE_NOTION_TOKEN" ] || exit 44
-echo "$FAKE_NOTION_TOKEN"
+case "$*" in
+  *todoist-api-token*) [ -n "$FAKE_TODOIST_TOKEN" ] || exit 44; echo "$FAKE_TODOIST_TOKEN" ;;
+  *) [ -n "$FAKE_NOTION_TOKEN" ] || exit 44; echo "$FAKE_NOTION_TOKEN" ;;
+esac
 EOF
   # 偽の curl（Notion の API）。ページは $FAKE_NOTION_DIR/<ID>.md（本文）と <ID>.title（タイトル）で用意し、ないページは 404 を返す。
   # 開発ログの一覧は $FAKE_NOTION_DIR/query.json を返す（FAKE_NOTION_QUERY_FAIL があれば 500）。
@@ -259,6 +266,29 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+# Todoist の API（api.todoist.com）。タスクの一覧は FAKE_TODOIST_TASKS（JSON。FAKE_TODOIST_LIST_FAIL があれば 500）、
+# 完了は 204（FAKE_TODOIST_CLOSE_FAIL があれば 500）、作成は送られた JSON を $FAKE_TODOIST_POSTS に残す（FAKE_TODOIST_POST_FAIL があれば 400）
+if [[ $url == https://api.todoist.com/* ]]; then
+  path=${url#*/api/v1}
+  echo "curl todoist=$method $path" >> "$FAKE_LOG"
+  echo "curl todoist-auth=$(grep -cF "Authorization: Bearer $FAKE_TODOIST_TOKEN" <<< "$cfg")" >> "$FAKE_LOG"
+  code=200
+  case "$method $path" in
+    "GET /tasks?"*)
+      if [ -n "$FAKE_TODOIST_LIST_FAIL" ]; then code=500; echo '{"error":"Internal Server Error"}' > "$out"
+      elif [ -n "$FAKE_TODOIST_TASKS" ]; then echo "$FAKE_TODOIST_TASKS" > "$out"
+      else echo '{"results":[],"next_cursor":null}' > "$out"; fi ;;
+    "POST /tasks/"*/close)
+      if [ -n "$FAKE_TODOIST_CLOSE_FAIL" ]; then code=500; echo '{"error":"Internal Server Error"}' > "$out"; else code=204; : > "$out"; fi ;;
+    "POST /tasks")
+      jq -c . "$data" >> "$FAKE_TODOIST_POSTS"
+      if [ -n "$FAKE_TODOIST_POST_FAIL" ]; then code=400; echo '{"error":"Invalid argument value"}' > "$out"
+      else echo '{"id":"new-task","content":"x"}' > "$out"; fi ;;
+    *) code=400; echo '{}' > "$out" ;;
+  esac
+  printf '%s' "$code"
+  exit 0
+fi
 path=${url#*/v1}
 echo "curl call=$method $path" >> "$FAKE_LOG"
 echo "curl auth=$(grep -cF "Authorization: Bearer $FAKE_NOTION_TOKEN" <<< "$cfg")" >> "$FAKE_LOG"
@@ -3001,14 +3031,149 @@ FAKE_ISSUES='[]' FAKE_IDEA_COUNT=1 FAKE_JUDGE_COUNT=1 "$bin/claude-auto-dev" "$r
 assert_eq "Notion を MCP で扱う回は、採用の案のファイルをそのまま渡す" "$(printf '%s\n' '地域ごとの落札の傾向' '## 何を作るか' '一覧')" "$(cat "$(ideas_dir)"/*.md 2>/dev/null)"
 assert_eq "Notion を MCP で扱う回は、審査の段に記録の分担を伝えない" "no" "$(call_args_after 2 -p | grep -q '開発ログの本文には「お題」と「調査メモの要点」だけを書く' && echo yes || echo no)"
 
-# 実装の回（Engineer）は今回の範囲の外なので、.notion とトークンがあっても今までどおり MCP で動く
+# 実装の回（Engineer）も、.notion とトークンがあれば、Notion を置き場とファイルで扱う（Fable の回と同じ仕組み）。
+# API キーで起動すると claude.ai のコネクタ（MCP）が読み込まれないので、MCP がなくても動けるようにする
 setup
 enable_notion
+FAKE_DEVLOG_TEXT=$'要約: Engineer #1: 反映すること\n種類: 実装\nリンク: https://example.com/issues/1\n反映待ち: はい\n\n- 設計の決まりが変わった' \
+  "$bin/claude-auto-dev" "$repo" >/dev/null 2>&1
+label="Notion をスクリプトで扱う実装の回"
+assert_eq "${label}は成功で終わる" "0" "$?"
+allowed=$(args_after --allowedTools)
+disallowed=$(args_after --disallowedTools)
+for tool in "${notion_mcp_tools[@]}"; do
+  assert_eq "${label}、${tool} を許さない" "no" "$(has_line "$allowed" "$tool")"
+  assert_eq "${label}、${tool} を禁止に入れる" "yes" "$(has_line "$disallowed" "$tool")"
+done
+assert_eq "${label}、置き場を読めるようにする" "yes" "$(has_line "$(args_after --add-dir)" "$(notion_dir)")"
+assert_eq "${label}、開発ログのファイルを書ける" "yes" "$(has_line "$allowed" "Edit(/$(notion_dir)/devlog/**)")"
+assert_eq "${label}、Notion は MCP では使えないと伝える" "yes" "$(grep -q 'Notion は MCP では使えない' "$FAKE_LOG" && echo yes || echo no)"
+assert_eq "${label}、開発ログのファイルの形を伝える" "yes" "$(grep -q '反映待ち: はい' "$FAKE_LOG" && echo yes || echo no)"
+assert_eq "${label}、起動の前にプロジェクトページを置く" "yes" "$(has_word "$(notion_files)" ./project.md)"
+assert_eq "${label}、Engineer の作業の場所（worktree・結果のファイル）も今までどおり書ける" "yes" "$(has_line "$allowed" "Edit(/$CLAUDE_AUTO_DEV_STATE_DIR/decision/my-app.md)")"
+post=$(head -n 1 "$FAKE_NOTION_POSTS" 2>/dev/null)
+assert_eq "${label}、書いた開発ログを足す" "Engineer #1: 反映すること" "$(jq -r '.properties["要約"].title[0].text.content' <<< "$post")"
+assert_eq "${label}、反映待ちを付けて足す" "true" "$(jq -r '.properties["反映待ち"].checkbox' <<< "$post")"
+assert_eq "${label}、回のあと置き場を消す" "no" "$([ -d "$(notion_dir)" ] && echo yes || echo no)"
+
+# .notion がなければ、実装の回も今までどおり MCP で動き、Keychain を読まない
+setup
 "$bin/claude-auto-dev" "$repo" >/dev/null 2>&1
-label="実装の回"
-assert_eq "${label}は、.notion があっても Notion の API を呼ばない" "0" "$(curl_calls)"
-assert_eq "${label}は、.notion があっても Notion の MCP を許す" "yes" "$(has_line "$(args_after --allowedTools)" mcp__claude_ai_Notion__notion-fetch)"
+label=".notion がない実装の回"
+assert_eq "${label}は、Notion の API を呼ばない" "0" "$(curl_calls)"
+assert_eq "${label}は、Notion の MCP を許す" "yes" "$(has_line "$(args_after --allowedTools)" mcp__claude_ai_Notion__notion-fetch)"
 assert_eq "${label}は、Keychain を読まない" "no" "$(grep -q '^security' "$FAKE_LOG" && echo yes || echo no)"
+
+# ---- Todoist をスクリプトで扱う（Engineer の回） ----
+# 設定ファイル <リポジトリ名>.todoist（project= と section= の2行）があり、Keychain に Todoist のトークン（todoist-api-token）も
+# あるときだけ、Engineer の回の Todoist の読み書きを起動スクリプトが行う。前の回の判断待ちのタスク（「🤖 #<番号> 」で始まるもの）は
+# 回の前に完了にし、判断待ちで止まったら、Claude が書いたタスクの名前のファイルからタスクを作る。どちらかがなければ MCP で動く
+todoist_mcp_tools=(mcp__claude_ai_Todoist__find-projects mcp__claude_ai_Todoist__find-sections mcp__claude_ai_Todoist__find-tasks
+  mcp__claude_ai_Todoist__add-tasks mcp__claude_ai_Todoist__complete-tasks)
+enable_todoist() {
+  printf 'project=%s\nsection=%s\n' tdproject tdsection > "$CLAUDE_AUTO_DEV_CONFIG_DIR/my-app.todoist"
+  export FAKE_TODOIST_TOKEN=fake-todoist-token-for-test
+}
+todoist_calls() { sed -n 's/^curl todoist=//p' "$FAKE_LOG"; }
+title_file="$tmp_root/never"
+todoist_tasks='{"results":[
+  {"id":"t-prev","content":"🤖 #1 キャッシュの日数を決める","labels":["判断待ち"]},
+  {"id":"t-other","content":"🤖 #12 別の Issue の判断","labels":["判断待ち"]},
+  {"id":"t-human","content":"#1 の件を本人が確かめる","labels":[]}],"next_cursor":null}'
+
+# 判断待ちで止まった回: 前の回のタスクを完了にし、新しいタスクを作る。Todoist の MCP は許さない
+setup
+enable_todoist
+title_file="$CLAUDE_AUTO_DEV_STATE_DIR/decision/my-app.title"
+FAKE_TODOIST_TASKS="$todoist_tasks" FAKE_DECISION_TITLE='キャッシュを何日持つか' "$bin/claude-auto-dev" "$repo" >/dev/null 2>&1
+label="Todoist をスクリプトで扱う実装の回"
+assert_eq "${label}は成功で終わる" "0" "$?"
+allowed=$(args_after --allowedTools)
+disallowed=$(args_after --disallowedTools)
+for tool in "${todoist_mcp_tools[@]}"; do
+  assert_eq "${label}、${tool} を許さない" "no" "$(has_line "$allowed" "$tool")"
+  assert_eq "${label}、${tool} を禁止に入れる" "yes" "$(has_line "$disallowed" "$tool")"
+done
+assert_eq "${label}、.notion がなければ Notion は MCP のまま" "yes" "$(has_line "$allowed" mcp__claude_ai_Notion__notion-fetch)"
+assert_eq "${label}、タスクの名前のファイルを書ける" "yes" "$(has_line "$allowed" "Edit(/$title_file)")"
+assert_eq "${label}、Todoist は MCP では使えないと伝える" "yes" "$(grep -q 'Todoist は MCP では使えない' "$FAKE_LOG" && echo yes || echo no)"
+assert_eq "${label}、タスクの名前のファイルの場所を伝える" "yes" "$(grep -qF "$title_file" "$FAKE_LOG" && echo yes || echo no)"
+assert_eq "${label}、登録先のプロジェクトとセクションでタスクを引く" "yes" "$(todoist_calls | grep '^GET /tasks?' | grep -F 'project_id=tdproject' | grep -qF 'section_id=tdsection' && echo yes || echo no)"
+assert_eq "${label}、前の回のこの Issue のタスクを完了にする" "yes" "$(has_line "$(todoist_calls)" 'POST /tasks/t-prev/close')"
+assert_eq "${label}、ほかの Issue のタスクは完了にしない" "no" "$(has_line "$(todoist_calls)" 'POST /tasks/t-other/close')"
+assert_eq "${label}、🤖 の付かないタスクは完了にしない" "no" "$(has_line "$(todoist_calls)" 'POST /tasks/t-human/close')"
+assert_eq "${label}、前の回のタスクは claude の起動より前に完了にする" "yes" "$(grep -n -e '^curl todoist=POST /tasks/t-prev/close' -e '^claude pwd=' "$FAKE_LOG" | head -n 1 | grep -q todoist && echo yes || echo no)"
+assert_eq "${label}、判断待ちのタスクを1件作る" "1" "$(wc -l < "$FAKE_TODOIST_POSTS" 2>/dev/null | tr -d ' ')"
+task=$(head -n 1 "$FAKE_TODOIST_POSTS" 2>/dev/null)
+assert_eq "${label}、タスクの名前は 🤖 #番号 と、書かれた決めてほしいこと" "🤖 #1 キャッシュを何日持つか" "$(jq -r .content <<< "$task")"
+assert_eq "${label}、説明に Issue の URL を入れる" "https://example.com/issues/1" "$(jq -r .description <<< "$task")"
+assert_eq "${label}、登録先のプロジェクト" "tdproject" "$(jq -r .project_id <<< "$task")"
+assert_eq "${label}、登録先のセクション" "tdsection" "$(jq -r .section_id <<< "$task")"
+assert_eq "${label}、ラベル 判断待ち を付ける" "判断待ち" "$(jq -r '.labels | join(",")' <<< "$task")"
+assert_eq "${label}、判断待ちのコメントは今までどおり" "yes" "$(comments | grep -qF 'A と B のどちらにするか' && echo yes || echo no)"
+assert_eq "${label}、トークンを curl の引数に入れない" "no" "$(grep '^curl arg=' "$FAKE_LOG" | grep -qF "$FAKE_TODOIST_TOKEN" && echo yes || echo no)"
+assert_eq "${label}、トークンはどの呼び出しでも設定（標準入力）で渡す" "no" "$(grep '^curl todoist-auth=' "$FAKE_LOG" | grep -qvx 'curl todoist-auth=1' && echo yes || echo no)"
+assert_eq "${label}、タスクの名前のファイルを残さない" "no" "$([ -e "$title_file" ] && echo yes || echo no)"
+assert_eq "${label}、失敗の通知はしない" "0" "$(grep '^osascript' "$FAKE_LOG" | grep -c 'Todoist')"
+
+# タスクの名前のファイルがなければ、Issue のタイトルを名前にする
+setup
+enable_todoist
+"$bin/claude-auto-dev" "$repo" >/dev/null 2>&1
+assert_eq "タスクの名前のファイルがなければ、Issue のタイトルを名前にする" "🤖 #1 直す" "$(head -n 1 "$FAKE_TODOIST_POSTS" 2>/dev/null | jq -r .content)"
+
+# PR になった回は、タスクを作らない
+setup
+enable_todoist
+FAKE_CLAUDE_COMMIT=1 FAKE_DECISION_TEXT= FAKE_PR_TEXT=$'🤖 [add] 足す\n本文' "$bin/claude-auto-dev" "$repo" >/dev/null 2>&1
+assert_eq "PR になった回は、Todoist のタスクを作らない" "no" "$([ -s "$FAKE_TODOIST_POSTS" ] && echo yes || echo no)"
+assert_eq "PR になった回も、PR は今までどおり作る" "1" "$(grep -c '^gh pr create arg=--title$' "$FAKE_LOG")"
+
+# タスクを作れなかったら、送る中身を failed に残して通知する。Issue は今までどおり判断待ちにする
+setup
+enable_todoist
+FAKE_TODOIST_POST_FAIL=1 FAKE_DECISION_TITLE='キャッシュを何日持つか' "$bin/claude-auto-dev" "$repo" >/dev/null 2>&1
+label="Todoist にタスクを作れないとき"
+assert_eq "${label}、回は成功で終わる" "0" "$?"
+td_failed="$CLAUDE_AUTO_DEV_STATE_DIR/todoist-failed/my-app"
+assert_eq "${label}、送る中身を failed に残す" "🤖 #1 キャッシュを何日持つか" "$(cat "$td_failed"/*.json 2>/dev/null | jq -r .content)"
+assert_eq "${label}、場所を通知する" "yes" "$(grep '^osascript' "$FAKE_LOG" | grep -qF "$td_failed" && echo yes || echo no)"
+assert_eq "${label}、Issue は判断待ちにする" "yes" "$(issue_edits | grep -q -- '--add-label needs-decision' && echo yes || echo no)"
+
+# 前の回のタスクを引けない・完了にできないときは、通知して回は続ける
+for fail_var in FAKE_TODOIST_LIST_FAIL FAKE_TODOIST_CLOSE_FAIL; do
+  setup
+  enable_todoist
+  env "$fail_var=1" FAKE_TODOIST_TASKS="$todoist_tasks" "$bin/claude-auto-dev" "$repo" >/dev/null 2>&1
+  label="前の回のタスクを片付けられないとき（${fail_var}）"
+  assert_eq "${label}、回は続ける" "1" "$(claude_calls)"
+  assert_eq "${label}、通知する" "yes" "$(grep '^osascript' "$FAKE_LOG" | grep -q 'Todoist' && echo yes || echo no)"
+done
+
+# トークンがない、.todoist がない、project= がないときは、今までどおり MCP で動く
+for case_name in token conf project; do
+  setup
+  enable_todoist
+  case "$case_name" in
+    token) export FAKE_TODOIST_TOKEN= ; label="Todoist のトークンがないとき" ;;
+    conf) rm "$CLAUDE_AUTO_DEV_CONFIG_DIR/my-app.todoist"; label=".todoist がないとき" ;;
+    project) echo "section=tdsection" > "$CLAUDE_AUTO_DEV_CONFIG_DIR/my-app.todoist"; label=".todoist に project= がないとき" ;;
+  esac
+  FAKE_TODOIST_TASKS="$todoist_tasks" "$bin/claude-auto-dev" "$repo" >/dev/null 2>&1
+  assert_eq "${label}、Todoist の API を呼ばない" "" "$(todoist_calls)"
+  assert_eq "${label}、Todoist の MCP（完了）を許す" "yes" "$(has_line "$(args_after --allowedTools)" mcp__claude_ai_Todoist__complete-tasks)"
+  assert_eq "${label}、Todoist の MCP（登録）を許す" "yes" "$(has_line "$(args_after --allowedTools)" mcp__claude_ai_Todoist__add-tasks)"
+  assert_eq "${label}、Todoist の MCP を禁止しない" "no" "$(has_line "$(args_after --disallowedTools)" mcp__claude_ai_Todoist__add-tasks)"
+  assert_eq "${label}、Todoist は MCP では使えないと伝えない" "no" "$(grep -q 'Todoist は MCP では使えない' "$FAKE_LOG" && echo yes || echo no)"
+done
+
+# Notion と Todoist の両方をスクリプトで扱う実装の回は、Notion と Todoist の MCP を1つも許さない
+setup
+enable_notion
+enable_todoist
+"$bin/claude-auto-dev" "$repo" >/dev/null 2>&1
+assert_eq "Notion と Todoist の両方をスクリプトで扱う実装の回は、Notion と Todoist の MCP を1つも許さない" "0" \
+  "$(args_after --allowedTools | grep -c -e '^mcp__claude_ai_Notion__' -e '^mcp__claude_ai_Todoist__')"
 
 # ---- Evaluator の回 ----
 # リポジトリに .claude/evaluator.md があれば、前の Evaluator の回から決まった間隔（既定は7日）がたち、Fable を使えるときに、
@@ -4502,5 +4667,27 @@ sweep_ready
 rm "$(sweep_last)"
 FAKE_MERGED_PRS=$(merged_days_ago 1) FAKE_USAGE_LIMIT=$(($(date +%s) + 3600)) run
 assert_eq "最初の全体の回が上限で止まったら、前の回の時刻を残さない" "no" "$([ -e "$(sweep_last)" ] && echo yes || echo no)"
+
+# ---- Notion・Todoist をスクリプトで扱う CI の直しの回（上の CI の直しの道具を使う） ----
+# CI の直しの回（Engineer）も、.notion とトークンがあれば Notion の MCP を使わない
+setup
+enable_notion
+ci_sha=$(ci_branch_push)
+FAKE_CI_PRS=$(ci_pr "$ci_sha" "$ci_failed_reason") FAKE_RUN_LOG="$ci_run_log" FAKE_CLAUDE_BRANCH=auto-7-feature \
+  FAKE_CLAUDE_COMMIT=1 FAKE_DECISION_TEXT= FAKE_PR_TEXT='直した' run
+label="Notion をスクリプトで扱う CI の直しの回"
+assert_eq "${label}、Notion の MCP を許さない" "no" "$(has_line "$(args_after --allowedTools)" mcp__claude_ai_Notion__notion-fetch)"
+assert_eq "${label}、置き場を読める" "yes" "$(has_line "$(args_after --add-dir)" "$(notion_dir)")"
+assert_eq "${label}、Notion は MCP では使えないと伝える" "yes" "$(grep -q 'Notion は MCP では使えない' "$FAKE_LOG" && echo yes || echo no)"
+
+# CI の直しの回も、.todoist とトークンがあれば Todoist の MCP を使わない（タスクは作らない）
+setup
+enable_todoist
+ci_sha=$(ci_branch_push)
+FAKE_CI_PRS=$(ci_pr "$ci_sha" "$ci_failed_reason") FAKE_RUN_LOG="$ci_run_log" FAKE_CLAUDE_BRANCH=auto-7-feature \
+  FAKE_CLAUDE_COMMIT=1 FAKE_DECISION_TEXT= FAKE_PR_TEXT='直した' run
+label="Todoist をスクリプトで扱う CI の直しの回"
+assert_eq "${label}、Todoist の MCP を許さない" "no" "$(has_line "$(args_after --allowedTools)" mcp__claude_ai_Todoist__complete-tasks)"
+assert_eq "${label}、Todoist の API を呼ばない" "" "$(todoist_calls)"
 
 [ "$failures" -eq 0 ] || exit 1
