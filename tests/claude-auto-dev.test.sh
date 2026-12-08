@@ -4163,7 +4163,7 @@ assert_eq "Auditor の回に、Planner と Auditor のいまのモデルを伝�
 assert_eq "Auditor の回に、Planner と Auditor をどちらも休むとは伝えない" "no" "$(grep -qF 'Fable の回（Planner・Auditor・Researcher）を休み' "$input" && echo yes || echo no)"
 
 # CI（PR の自動レビューの Lint・テスト）で落ちた auto-dev の PR は、失敗したログの末尾を付けて Engineer に1回だけ直させる。
-# 落ちたかは、PR の checks ではなく、最後の自動レビューのコメントで見る（テストのステップは continue-on-error なので、checks は通って見える）
+# 落ちたかは、PR の checks ではなく、最後の自動レビューのコメントで見る（コメントの「レビューした版」で、どの版で落ちたかがわかるため）
 ci_branch_push() { # PR のブランチ（auto-7-feature）をリモートに作り、先頭のコミットを返す
   (cd "$tmp/seed" && git switch -q -c auto-7-feature && echo feature > feature.txt && git add feature.txt &&
     git commit -qm feature && git push -q origin auto-7-feature && git switch -q main)
