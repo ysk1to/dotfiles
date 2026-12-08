@@ -30,19 +30,16 @@ jobs:
 
       - name: Lint とテスト
         id: test
-        continue-on-error: true
+        # 落ちたら test ジョブを赤にする。review ジョブは if: always() で動き、outputs.outcome で結果を受け取ってマージを止める
         run: |
-          set -o pipefail
-          {
-            set -e
-            command -v shellcheck >/dev/null || brew install shellcheck
-            echo '$ make lint'
-            make lint
-            for t in tests/*.test.sh; do
-              echo "\$ $t"
-              "$t"
-            done
-          } 2>&1 | tee "$RUNNER_TEMP/test.log"
+          set -e
+          command -v shellcheck >/dev/null || brew install shellcheck
+          echo '$ make lint'
+          make lint
+          for t in tests/*.test.sh; do
+            echo "\$ $t"
+            "$t"
+          done
 
   review:
     needs: test
