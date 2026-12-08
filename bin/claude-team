@@ -62,7 +62,7 @@ tmux select-pane -t "$sub" -T Sub
 for pane in "$main" "$sub"; do
   tmux send-keys -t "$pane" claude Enter
 done
-# 右下は自動開発の監視（claude-auto-dev-watch。ペインの名前は自分で auto-dev にする）。ディレクトリがリポジトリ
+# 右下は自動開発の監視（別のリポジトリの claude-auto-dev-watch。.zprofile が PATH に足す。ペインの名前は自分で auto-dev にする）。ディレクトリがリポジトリ
 # （worktree なら元のリポジトリ）の中なら、そのリポジトリに絞る。シェルは C-q + S のポップアップで開く
 watch_cmd=claude-auto-dev-watch
 common=$(git -C "$DIR" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) &&
