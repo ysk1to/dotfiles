@@ -1,0 +1,47 @@
+#!/bin/bash
+# Claude Code の PreToolUse フック（Bash）から呼ばれ、コミットのメッセージと PR の本文に署名行があれば止める。
+# CLAUDE.md で付けないと決めているのに、システムの側から付けるよう指示が来るので、文章の決まりだけでは読み落とすため。
+# - git commit: メッセージ（コマンドの中、または -F・--file のファイル）の行の頭に Co-Authored-By: がある
+# - gh pr create・gh pr edit: 本文（コマンドの中、または --body-file・-F のファイル）の行の頭に Generated with Claude Code がある
+# 文の中で触れるだけ（行の頭でない）なら止めない。止めるときは終了コード 2 で、理由を標準エラーに出す
+
+input=$(cat)
+command=$(echo "$input" | jq -r '.tool_input.command // empty')
+cwd=$(echo "$input" | jq -r '.cwd // empty')
+[ -n "$command" ] || exit 0
+
+if [[ $command =~ git[[:space:]]([^\;\&\|]*[[:space:]])?commit([[:space:]]|$) ]]; then
+  kind='commit'
+  pattern='^[[:space:]]*co-authored-by:'
+  label='Co-Authored-By の行'
+elif [[ $command =~ gh[[:space:]]+pr[[:space:]]+(create|edit)([[:space:]]|$) ]]; then
+  kind='pr'
+  pattern='^[[:space:]]*(🤖[[:space:]]*)?generated with \[?claude code'
+  label='Generated with Claude Code の行'
+else
+  exit 0
+fi
+
+# コマンドの中と、渡したファイルの中身を合わせて見る。ファイルの相対パスは、セッションのディレクトリから読む
+text=$command
+if [ -n "$cwd" ]; then cd "$cwd" 2> /dev/null || true; fi
+while IFS= read -r file; do
+  file=${file#\"}
+  file=${file%\"}
+  file=${file#\'}
+  file=${file%\'}
+  [ -f "$file" ] && text+=$'\n'$(cat "$file")
+done < <(echo "$command" | grep -oE -- "(-F|--file|--body-file)(=|[[:space:]]+)(\"[^\"]*\"|'[^']*'|[^[:space:];&|]+)" |
+  sed -E 's/^(-F|--file|--body-file)(=|[[:space:]]+)//')
+
+found=$(echo "$text" | grep -iE -- "$pattern" | head -n 1)
+[ -n "$found" ] || exit 0
+
+if [ "$kind" = commit ]; then
+  where='コミットのメッセージ'
+else
+  where='PR の本文'
+fi
+echo "${where}に${label}があります: ${found}
+CLAUDE.md の決まりで、署名行は付けません。この行を消してから、もう一度実行してください。" >&2
+exit 2
