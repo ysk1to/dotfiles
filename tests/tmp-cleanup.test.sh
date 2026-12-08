@@ -1,6 +1,6 @@
 #!/bin/bash
 # tests/ のテストが、mktemp で作った一時フォルダを終わるときに消しているかを確かめる。実行: tests/tmp-cleanup.test.sh
-# テストを実際には動かさず、書き方だけを見る。決まりは次のとおり（tests/claude-auto-dev.test.sh と同じ形）。
+# テストを実際には動かさず、書き方だけを見る。決まりは次のとおり。
 # - mktemp で作ったものは、trap 'rm -rf "$変数"' EXIT で消す変数そのものか、その変数のフォルダの下（mktemp -d "$変数/XXXXXX"）に作る
 
 cd "$(dirname "$0")/.." || exit 1
