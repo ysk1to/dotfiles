@@ -1,7 +1,8 @@
 # プルリクエストを自動でレビューし、問題がなければマージする。
 # 判断に迷う点があるとき、Lint かテストが落ちたとき、レビューが動かなかったときは、マージせずに PR にコメントして PR を作った人をメンションする。
 # 認証には Pro・Max プランの OAuth トークンを使う（`claude setup-token` で作り、Secret の CLAUDE_CODE_OAUTH_TOKEN に登録）。
-# レビューの共通の手順は reviewer スキル（ysk1to/dotfiles の claude/skills/reviewer/SKILL.md）にあり、公開の master から取得してプロンプトに入れる。
+# レビューの共通の手順は reviewer スキル（ysk1to/claude-auto-dev の skills/reviewer/SKILL.md）にあり、非公開の main から取得してプロンプトに入れる。
+# 取得には claude-auto-dev の読み取り専用のデプロイキーを使う（Secret の REVIEWER_SKILL_DEPLOY_KEY。Dependabot の PR のため、Dependabot 用の Secret にも登録する）。
 # ほかのリポジトリに導入するときは、プロンプトの <repository>（このリポジトリに固有のこと）と、Lint とテストのステップを合わせる。
 name: PR review
 
@@ -72,16 +73,30 @@ jobs:
           delim="EOF_$(openssl rand -hex 8)"
           { echo "review<<$delim"; printf '%s\n' "$prev"; echo "$delim"; } >> "$GITHUB_OUTPUT"
 
-      # Reviewer の共通の手順（reviewer スキル）を、公開しているこのリポジトリの master から取得する。
-      # PR の中身ではなく、マージ済みのスキルを使う（PR でスキルを変えても、その PR のレビューには効かない）。
+      # Reviewer の共通の手順（reviewer スキル）を、非公開の ysk1to/claude-auto-dev の main から、読み取り専用のデプロイキーで取得する。
+      # PR の中身ではなく、マージ済みのスキルを使う（claude-auto-dev でスキルを変えても、マージするまでレビューには効かない）。
       # 取得できない・中身が空のときはステップを失敗させる。レビューは動かず、「レビューが実行できませんでした」（要確認）になる
       - name: reviewer スキルを取得する
         id: skill
+        env:
+          DEPLOY_KEY: ${{ secrets.REVIEWER_SKILL_DEPLOY_KEY }}
         run: |
-          skill_file="$RUNNER_TEMP/reviewer-SKILL.md"
-          curl -fsSL --retry 3 -o "$skill_file" https://raw.githubusercontent.com/ysk1to/dotfiles/master/claude/skills/reviewer/SKILL.md
-          # 先頭の frontmatter（最初の --- から次の --- まで）は渡さない（bin/claude-auto-dev と同じ書き方）
-          body=$(awk 'NR == 1 && $0 == "---" { fm = 1; next } fm == 1 { if ($0 == "---") fm = 2; next } 1' "$skill_file")
+          # 鍵と取ったものは $RUNNER_TEMP の下だけに置き、ステップが終わったら消す（セルフホストランナーに残さない）
+          work=$(mktemp -d "$RUNNER_TEMP/reviewer-skill.XXXXXX")
+          trap 'rm -rf "$work"' EXIT
+          if [ -z "$DEPLOY_KEY" ]; then
+            echo "::error::Secret の REVIEWER_SKILL_DEPLOY_KEY がありません"
+            exit 1
+          fi
+          printf '%s\n' "$DEPLOY_KEY" > "$work/key"
+          chmod 600 "$work/key"
+          # GitHub の SSH のホスト鍵（https://api.github.com/meta の ssh_keys）。手元の ssh の設定は読まず（-F /dev/null）、接続を使い回さない（ControlMaster=no）ので、終わったら切れる
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$work/known_hosts"
+          export GIT_SSH_COMMAND="ssh -F /dev/null -i $work/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$work/known_hosts -o StrictHostKeyChecking=yes -o ControlMaster=no -o BatchMode=yes"
+          git clone -q --depth 1 --no-checkout --branch main git@github.com:ysk1to/claude-auto-dev.git "$work/repo"
+          git -C "$work/repo" show HEAD:skills/reviewer/SKILL.md > "$work/SKILL.md"
+          # 先頭の frontmatter（最初の --- から次の --- まで）は渡さない（claude-auto-dev の bin/claude-auto-dev と同じ書き方）
+          body=$(awk 'NR == 1 && $0 == "---" { fm = 1; next } fm == 1 { if ($0 == "---") fm = 2; next } 1' "$work/SKILL.md")
           if [ -z "$(printf '%s' "$body" | tr -d '[:space:]')" ]; then
             echo "::error::reviewer スキルの中身が空です"
             exit 1
