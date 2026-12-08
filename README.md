@@ -6,7 +6,7 @@ macOS用の設定ファイル管理リポジトリ
 
 ### Shell設定
 - `.zshrc` - zshの基本設定
-- `.zprofile` - 環境変数とPATH設定
+- `.zprofile` - 環境変数とPATH設定（`~/claude-auto-dev/bin` があれば、`~/bin` より前に足す）
 - `.zpreztorc` - Preztoフレームワーク設定
 - `.p10k.zsh` - Powerlevel10kテーマ設定
 
