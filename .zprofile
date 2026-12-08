@@ -18,4 +18,7 @@ export PATH="$GOENV_ROOT/shims:$PATH"
 # local bin
 export PATH="$HOME/bin:$PATH"
 
+# 自動開発（非公開の別リポジトリ ~/claude-auto-dev）のスクリプト。~/bin に残る古い同名のスクリプトより先に見つかるよう、前に足す
+[ -d "$HOME/claude-auto-dev/bin" ] && export PATH="$HOME/claude-auto-dev/bin:$PATH"
+
 [ -f ~/.zprofile.local  ] && . ~/.zprofile.local
