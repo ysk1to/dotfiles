@@ -1,6 +1,6 @@
 DOTPATH    := $(realpath $(dir $(lastword $(MAKEFILE_LIST))))
 CANDIDATES := $(wildcard .??*) bin
-EXCLUSIONS := .DS_Store .git .gitmodules .gitignore
+EXCLUSIONS := .DS_Store .git .gitmodules .gitignore .github .claude
 DOTFILES   := $(filter-out $(EXCLUSIONS), $(CANDIDATES))
 
 VSCODE_DIR := $(HOME)/Library/Application Support/Code/User
@@ -75,13 +75,13 @@ check: ## Check symlinks, iTerm2 default profile and Homebrew packages
 	@ng=0; for pair in $(LINKS); do \
 	  src=$${pair%%,*}; dst=$$(printf '%s' "$${pair#*,}" | tr '@' ' '); \
 	  if [ "$$(readlink "$$dst")" = "$$src" ]; then echo "  ok  $$dst"; \
-	  else echo "  NG  $$dst（make install で作り直せます）"; ng=1; fi; \
+	  else echo "  NG  $${dst}（make install で作り直せます）"; ng=1; fi; \
 	done; \
 	echo ''; echo '==> Checking external Claude Code skills.'; \
 	for skill in $(EXTERNAL_SKILLS); do \
 	  name=$$(echo "$$skill" | cut -d, -f1); commit=$$(echo "$$skill" | cut -d, -f3); \
 	  if $(DOTPATH)/bin/claude-skill-install --check "$$name" "$$commit"; then echo "  ok  $$name"; \
-	  else echo "  NG  $$name（make deploy-claude で置き直せます）"; ng=1; fi; \
+	  else echo "  NG  $${name}（make deploy-claude で置き直せます）"; ng=1; fi; \
 	done; \
 	echo ''; echo '==> Checking iTerm2 default profile.'; \
 	if $(DOTPATH)/bin/iterm-default-profile --check $(DOTPATH)/iterm2/profile.json; then echo "  ok  iTerm2 の既定のプロファイル"; \
