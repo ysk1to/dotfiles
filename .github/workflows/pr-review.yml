@@ -181,14 +181,18 @@ jobs:
           decision=$(echo "$RESULT" | jq -r .decision)
           [ "$decision" = merge ] || [ ${#reasons[@]} -gt 0 ] || reasons+=("レビューで、人の判断が必要と判定されました")
 
-          # ワークフローと Claude Code の設定（claude/ の CLAUDE.md・権限・hooks・スキルと、このリポジトリでの Claude への指示の .claude/）は、自動レビューや Claude の動きそのものにかかわるので、人が見てからマージする
-          protected=$(gh pr diff "$PR" --name-only | grep -E '^(\.github/|\.claude/|claude/)' || true)
-          [ -z "$protected" ] || reasons+=("自動レビューや Claude Code の設定にかかわるファイルを変更しています: $(echo $protected)")
-          if gh pr view "$PR" --json labels -q '.labels[].name' | grep -qx 'no-auto-merge'; then
-            reasons+=("\`no-auto-merge\` ラベルが付いています")
+          # ワークフローと Claude Code の設定（claude/ の CLAUDE.md・権限・hooks・スキルと、このリポジトリでの Claude への指示の .claude/）は、自動レビューや Claude の動きそのものにかかわるので、人が見てからマージする。
+          # その判定と no-auto-merge のラベルの確かめは、スクリプトにしてテストしている（tests/pr-review-merge-blockers.test.sh）。
+          # 一覧やラベルが取れないときも、マージを止める理由が出る（#267）。スクリプト自体が失敗したときも止める
+          if blockers=$(bash .github/scripts/pr-review-merge-blockers.sh "$PR"); then
+            while IFS= read -r line; do
+              [ -z "$line" ] || reasons+=("$line")
+            done <<< "$blockers"
+          else
+            reasons+=("変更されたファイルとラベルを確かめられませんでした（[実行ログ]($RUN_URL)）")
           fi
 
-          # この PR で古くなる記述。自動でマージしないファイル（上の protected と同じ判定）のものだけを受け付ける（それ以外は、同じ PR で直せる）
+          # この PR で古くなる記述。自動でマージしないファイル（.github/scripts/pr-review-merge-blockers.sh の protected_re と同じ判定）のものだけを受け付ける（それ以外は、同じ PR で直せる）
           followups=$(echo "$RESULT" | jq -c '[(.followups // [])[] | select(.file | test("^(\\.github/|\\.claude/|claude/)"))]')
 
           # タイトルをそのままコミットメッセージにする（コミットと PR のタイトルは同じ形式）。
