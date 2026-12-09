@@ -34,11 +34,38 @@ assert_eq "このリポジトリの古い判定のスクリプトを呼ばない
 assert_eq "古い判定のスクリプトは消してある" no "$([ -e .github/scripts/pr-review-merge-blockers.sh ] && echo yes || echo no)"
 
 # 共通の枠（claude-auto-dev の .github/pr-review/template.yml と同じにする所）がそろっている
-for name in prev fetch fallback; do
+for name in prev fetch fallback reasons test-env; do
   assert_eq "共通の枠 $name の始まりと終わりが1つずつある" "1 1" \
     "$(grep -c "# >>> pr-review 共通: $name\$" "$wf") $(grep -c "# <<< pr-review 共通: $name\$" "$wf")"
 done
 assert_eq "共通の段の版をコメントに書く" 1 "$(grep -c '共通の段: ' "$wf")"
+
+# テストの結果などの理由は、取得した reasons.sh が出す（#273）。文言を直に書かない
+# shellcheck disable=SC2016 # ワークフローの中の文字列そのものを探す
+assert_eq "「マージするか決める」は、取得した reasons.sh を呼ぶ" 1 "$(grep -cF 'bash "$PR_REVIEW_DIR/reasons.sh"' "$wf")"
+assert_eq "テストの結果の文言を直に書かない" 0 "$(grep -c 'Lint かテストが通りませんでした' "$wf")"
+for key in CHECKS_REACHED UNTESTED UI SHOTS RUN_URL; do
+  assert_eq "「マージするか決める」の env に $key を渡す" 1 "$(grep -cE "^          $key: " "$wf")"
+done
+# shellcheck disable=SC2016
+assert_eq "env の CHECKS_REACHED は test ジョブの checks_reached" 1 \
+  "$(grep -cF 'CHECKS_REACHED: ${{ needs.test.outputs.checks_reached }}' "$wf")"
+# このリポジトリは、テストしないファイルや画面を出さないので空にする
+for key in UNTESTED UI SHOTS; do
+  assert_eq "env の $key は空" 1 "$(grep -cE "^          $key: \"\"\$" "$wf")"
+done
+
+# test ジョブは、道具の準備のあと、Lint の直前で reached=true を出し、checks_reached として渡す
+# shellcheck disable=SC2016
+assert_eq "test ジョブの outputs に checks_reached がある" 1 \
+  "$(grep -cF 'checks_reached: ${{ steps.test.outputs.reached }}' "$wf")"
+line_of() { grep -nF -- "$1" "$wf" | head -1 | cut -d: -f1; }
+# shellcheck disable=SC2016
+reached=$(line_of 'echo "reached=true" >> "$GITHUB_OUTPUT"')
+brew=$(line_of 'brew install shellcheck')
+lint=$(line_of "echo '\$ make lint'")
+assert_eq "reached=true は道具の準備のあと、Lint の直前にある" yes \
+  "$([ -n "$reached" ] && [ -n "$brew" ] && [ -n "$lint" ] && [ "$brew" -lt "$reached" ] && [ "$reached" -lt "$lint" ] && echo yes || echo no)"
 
 [ "$failures" -eq 0 ] || { echo "$failures 件失敗"; exit 1; }
 echo "すべて通りました"

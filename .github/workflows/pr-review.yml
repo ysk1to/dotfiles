@@ -29,6 +29,8 @@ jobs:
       contents: read
     outputs:
       outcome: ${{ steps.test.outcome }}
+      # Lint・テストのステップまで進んだか（true か空）。空のまま落ちたら、環境の準備での失敗
+      checks_reached: ${{ steps.test.outputs.reached }}
     steps:
       - uses: actions/checkout@v6
 
@@ -38,6 +40,8 @@ jobs:
         run: |
           set -e
           command -v shellcheck >/dev/null || brew install shellcheck
+          # 道具の準備のあと（Lint とテストの直前）で進んだことを残す
+          echo "reached=true" >> "$GITHUB_OUTPUT"
           echo '$ make lint'
           make lint
           for t in tests/*.test.sh; do
@@ -179,6 +183,12 @@ jobs:
             - PR: #${{ github.event.pull_request.number }}。ベースのブランチは `${{ github.base_ref }}` で、差分は `origin/${{ github.base_ref }}...HEAD` で読む。
             - Lint とテストの結果: このワークフローが、レビューの前に macOS で `make lint`（shellcheck と JSON の構文チェック）と
               `tests/*.test.sh` を実行済みで、結果は「${{ needs.test.outputs.outcome }}」（success なら全部通過）。
+            # >>> pr-review 共通: test-env
+            - Lint・テストのステップまで: 「${{ needs.test.outputs.checks_reached == 'true' && '進んだ' || '進んでいない' }}」。
+              結果が success でなく、Lint・テストのステップまで進んでいないときは、ランナーの準備やアクションのダウンロードなど、環境の準備で失敗している。
+              Lint もテストも実行されていないので、失敗の原因をコードに求めない。判定の理由は「環境の失敗（Lint・テストは未実行）。再実行してください」とし、
+              失敗の原因を推測した指摘（concerns）は出さない。差分そのものへの指摘は、いつもどおり出してよい。
+            # <<< pr-review 共通: test-env
             - 前回のレビューのコメント（初めてなら「なし」）:
             <previous-review>
             ${{ steps.prev.outputs.review }}
@@ -191,6 +201,11 @@ jobs:
         if: always()
         env:
           TEST: ${{ needs.test.outputs.outcome }}
+          CHECKS_REACHED: ${{ needs.test.outputs.checks_reached }}
+          # テストしないファイルと画面（使うリポジトリだけ test ジョブの outputs を渡す。使わないなら空）
+          UNTESTED: ""
+          UI: ""
+          SHOTS: ""
           REVIEW: ${{ steps.review.outcome }}
           RESULT: ${{ steps.review.outputs.structured_output }}
           # 持ち主（github.repository_owner）だと、Organization に移したときに人へ通知が届かないので、PR を作った人にする
@@ -214,7 +229,17 @@ jobs:
           # <<< pr-review 共通: fallback
 
           reasons=()
-          [ "$TEST" = success ] || reasons+=("Lint かテストが通りませんでした（[実行ログ]($RUN_URL)）")
+          # >>> pr-review 共通: reasons
+          # Lint・テストの結果、テストしないファイル、画面の理由は、共通の段の reasons.sh にある（env の TEST・CHECKS_REACHED・UNTESTED・UI・SHOTS を読む）。
+          # スクリプト自体が失敗したときも止める
+          if test_reasons=$(bash "$PR_REVIEW_DIR/reasons.sh"); then
+            while IFS= read -r line; do
+              [ -z "$line" ] || reasons+=("$line")
+            done <<< "$test_reasons"
+          else
+            reasons+=("テストの結果を確かめられませんでした（[実行ログ]($RUN_URL)）")
+          fi
+          # <<< pr-review 共通: reasons
           if [ "$REVIEW" != success ] || ! echo "$RESULT" | jq -e .decision >/dev/null 2>&1; then
             reasons+=("レビューが実行できませんでした（[実行ログ]($RUN_URL)）")
             RESULT='{"decision":"needs_human","reason":"","changes":[],"concerns":[],"followups":[],"previous":{"fixed":[],"remaining":[]}}'
