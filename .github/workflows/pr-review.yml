@@ -221,7 +221,7 @@ jobs:
         run: |
           # >>> pr-review 共通: fallback
           # 共通の段を取得できなかったら、マージせずに要確認にして止める（取得のステップが失敗したときは、レビューも動いていない）
-          if [ -z "$PR_REVIEW_DIR" ] || [ ! -f "$PR_REVIEW_DIR/merge-blockers.sh" ]; then
+          if [ -z "$PR_REVIEW_DIR" ] || [ ! -f "$PR_REVIEW_DIR/decide.sh" ]; then
             printf '## 自動レビュー: 要確認（マージしていません）\n\n- 要確認: 共通の段を取得できませんでした（[実行ログ](%s)）\n\n@%s 確認をお願いします。\n' \
               "$RUN_URL" "$AUTHOR" > "$RUNNER_TEMP/comment.md"
             gh pr comment "$PR" --body-file "$RUNNER_TEMP/comment.md" || true
@@ -229,97 +229,8 @@ jobs:
           fi
           # <<< pr-review 共通: fallback
 
-          reasons=()
-          # >>> pr-review 共通: reasons
-          # Lint・テストの結果、テストしないファイル、画面の理由は、共通の段の reasons.sh にある（env の TEST・CHECKS_REACHED・UNTESTED・UI・SHOTS を読む）。
-          # スクリプト自体が失敗したときも止める
-          if test_reasons=$(bash "$PR_REVIEW_DIR/reasons.sh"); then
-            while IFS= read -r line; do
-              [ -z "$line" ] || reasons+=("$line")
-            done <<< "$test_reasons"
-          else
-            reasons+=("テストの結果を確かめられませんでした（[実行ログ]($RUN_URL)）")
-          fi
-          # <<< pr-review 共通: reasons
-          if [ "$REVIEW" != success ] || ! echo "$RESULT" | jq -e .decision >/dev/null 2>&1; then
-            reasons+=("レビューが実行できませんでした（[実行ログ]($RUN_URL)）")
-            RESULT='{"decision":"needs_human","reason":"","changes":[],"concerns":[],"followups":[],"previous":{"fixed":[],"remaining":[]}}'
-          fi
-          decision=$(echo "$RESULT" | jq -r .decision)
-          [ "$decision" = merge ] || [ ${#reasons[@]} -gt 0 ] || reasons+=("レビューで、人の判断が必要と判定されました")
-
-          # 守るファイル（conf の PROTECTED_RE）と no-auto-merge のラベルの確かめは、共通の段の merge-blockers.sh にある。
-          # 一覧やラベルが取れないときも、マージを止める理由が出る。conf が読めないときなど、スクリプト自体が失敗したときも止める
-          if blockers=$(bash "$PR_REVIEW_DIR/merge-blockers.sh" "$PR"); then
-            while IFS= read -r line; do
-              [ -z "$line" ] || reasons+=("$line")
-            done <<< "$blockers"
-          else
-            reasons+=("変更されたファイルとラベルを確かめられませんでした（[実行ログ]($RUN_URL)）")
-          fi
-
-          # >>> pr-review 共通: followups-filter
-          # この PR で古くなる記述。受け付けるのは、自動でマージしないファイル（conf の PROTECTED_RE）と conf の FOLLOWUP_EXTRA_RE に当たるものだけ
-          # （それ以外は、同じ PR で直せる）。判定は共通の段の followups.sh にある。スクリプト自体が失敗したときは止める
-          if ! followups=$(printf '%s' "$RESULT" | bash "$PR_REVIEW_DIR/followups.sh" filter); then
-            followups='[]'
-            reasons+=("古くなる記述を確かめられませんでした（[実行ログ]($RUN_URL)）")
-          fi
-          # <<< pr-review 共通: followups-filter
-
-          # タイトルをそのままコミットメッセージにする（コミットと PR のタイトルは同じ形式）。
-          # レビューの途中で push されていたら、レビューしていないコードになるのでマージしない
-          if [ ${#reasons[@]} -eq 0 ] && ! gh pr merge "$PR" --squash --subject "$TITLE" --body "" --match-head-commit "$HEAD_SHA"; then
-            reasons+=("マージに失敗しました（[実行ログ]($RUN_URL)）")
-          fi
-
-          # >>> pr-review 共通: followups
-          # 古くなった記述は、忘れないよう、マージしたときに種類ごとの常設の Issue に追記する（なければ作る）。
-          # ラベルは conf の FOLLOWUP_LABEL と FOLLOWUP_SUBDIR_CLAUDE_LABEL で決める。処理は共通の段の followups.sh にある
-          followup_note=""
-          if [ ${#reasons[@]} -eq 0 ] && [ "$(printf '%s' "$followups" | jq length)" -gt 0 ]; then
-            followup_note=$(printf '%s' "$followups" | bash "$PR_REVIEW_DIR/followups.sh" issues) ||
-              followup_note="Issue を作れませんでした（[実行ログ]($RUN_URL)）。この一覧から Issue を作ってください。 @$AUTHOR"
-          fi
-          # <<< pr-review 共通: followups
-
-          # コメントは、結論 → 指摘 → 変更の内容 → 前回の指摘 の順に書く。中身のない節は出さない
-          section() {
-            local body
-            body=$(echo "$2" | jq -r "$3")
-            [ -z "$body" ] || printf '\n### %s\n%s\n' "$1" "$body"
-          }
-          concern='map("- " + (if .file then "`" + .file + (if .line then ":" + (.line | tostring) else "" end) + "` " else "" end) + .detail) | join("\n")'
-          {
-            # 前回のレビューの取り出しが、この見出しの始まり（## 自動レビュー）を目印にしている
-            if [ ${#reasons[@]} -eq 0 ]; then
-              echo "## 自動レビュー: マージしました"
-            else
-              echo "## 自動レビュー: 要確認（マージしていません）"
-              echo
-              printf -- '- %s\n' "${reasons[@]}"
-              echo
-              echo "@$AUTHOR 確認をお願いします。"
-            fi
-            section "判定の理由" "$RESULT" '.reason // ""'
-            section "対応が要る指摘" "$RESULT" "[(.concerns // [])[] | select(.blocking)] | $concern"
-            section "参考（対応は任意）" "$RESULT" "[(.concerns // [])[] | select(.blocking | not)] | $concern"
-            section "この PR で古くなる記述（別の PR で直す）" "$followups" 'map("- `" + .file + "` " + .detail) | join("\n")'
-            [ -z "$followup_note" ] || printf '\n%s\n' "$followup_note"
-            section "変更の内容" "$RESULT" '(.changes // []) | map("- " + .) | join("\n")'
-            section "前回の指摘" "$RESULT" '(.previous // {}) as $p | [($p.fixed // [])[] | "- 直った: " + .] + [($p.remaining // [])[] | "- 残っている: " + .] | join("\n")'
-            echo
-            # 次のレビューで、前回からの変更を読めるようにする。取得した共通の段の版も残す（ずれに気づけるように）
-            echo "レビューした版: \`$HEAD_SHA\`"
-            echo "共通の段: \`$PR_REVIEW_SHA\`"
-          } > "$RUNNER_TEMP/comment.md"
-          gh pr comment "$PR" --body-file "$RUNNER_TEMP/comment.md"
-
-          if [ ${#reasons[@]} -eq 0 ]; then
-            # GITHUB_TOKEN でマージすると、本文の Closes #<番号> があっても Issue が閉じないので、ここで閉じる
-            # Actions の bash は pipefail なので、取得の失敗も無視してステップを失敗にしない
-            { gh pr view "$PR" --json closingIssuesReferences -q '.closingIssuesReferences[].url' || true; } |
-              while read -r issue; do
-                gh issue close "$issue" --reason completed --comment "PR #$PR の自動マージで完了しました。" || true
-              done
-          fi
+          # >>> pr-review 共通: decide
+          # マージを止める理由（Lint・テスト、レビュー、守るファイルとラベル、古くなる記述）を集めて、なければマージし、結果をコメントする。
+          # マージしたら、古くなる記述の Issue、conf の DEPLOY のデプロイの起動、PR が閉じる Issue を閉じる処理もする。処理は共通の段の decide.sh にある
+          bash "$PR_REVIEW_DIR/decide.sh"
+          # <<< pr-review 共通: decide
