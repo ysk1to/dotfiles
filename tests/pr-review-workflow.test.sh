@@ -24,9 +24,6 @@ protected_re=$(sed -n 's/^PROTECTED_RE=//p' "$conf" 2>/dev/null)
 assert_eq "conf の PROTECTED_RE は .github/・.claude/・claude/ を守る" '^(\.github/|\.claude/|claude/)' "$protected_re"
 assert_eq "conf は KEY=値 の行だけ" 0 "$(grep -cvE '^[A-Z_]+=|^#|^$' "$conf" 2>/dev/null)"
 
-# followups を受け付ける判定（jq の test）は、conf の PROTECTED_RE と同じにする（jq の文字列の中なので \ は2つ）
-jq_re=$(printf '%s' "$protected_re" | sed 's/\\/\\\\/g')
-assert_eq "followups の判定は conf の PROTECTED_RE と同じ" 1 "$(grep -cF "select(.file | test(\"$jq_re\"))" "$wf")"
 
 # shellcheck disable=SC2016 # ワークフローの中の文字列そのものを探す
 assert_eq "「マージするか決める」は、取得した merge-blockers.sh を呼ぶ" 1 "$(grep -cF 'bash "$PR_REVIEW_DIR/merge-blockers.sh" "$PR"' "$wf")"
@@ -34,7 +31,7 @@ assert_eq "このリポジトリの古い判定のスクリプトを呼ばない
 assert_eq "古い判定のスクリプトは消してある" no "$([ -e .github/scripts/pr-review-merge-blockers.sh ] && echo yes || echo no)"
 
 # 共通の枠（claude-auto-dev の .github/pr-review/template.yml と同じにする所）がそろっている
-for name in prev fetch fallback reasons test-env; do
+for name in prev fetch fallback reasons test-env followups-filter followups; do
   assert_eq "共通の枠 $name の始まりと終わりが1つずつある" "1 1" \
     "$(grep -c "# >>> pr-review 共通: $name\$" "$wf") $(grep -c "# <<< pr-review 共通: $name\$" "$wf")"
 done
@@ -66,6 +63,21 @@ brew=$(line_of 'brew install shellcheck')
 lint=$(line_of "echo '\$ make lint'")
 assert_eq "reached=true は道具の準備のあと、Lint の直前にある" yes \
   "$([ -n "$reached" ] && [ -n "$brew" ] && [ -n "$lint" ] && [ "$brew" -lt "$reached" ] && [ "$reached" -lt "$lint" ] && echo yes || echo no)"
+
+# 古くなる記述（followups）の受け付けと Issue は、取得した followups.sh が行う（#275）。判定の正規表現と Issue の作成を直に書かない
+# shellcheck disable=SC2016 # ワークフローの中の文字列そのものを探す
+assert_eq "受け付けは、取得した followups.sh filter を呼ぶ" 1 "$(grep -cF 'bash "$PR_REVIEW_DIR/followups.sh" filter' "$wf")"
+# shellcheck disable=SC2016
+assert_eq "Issue は、取得した followups.sh issues で作る" 1 "$(grep -cF 'bash "$PR_REVIEW_DIR/followups.sh" issues' "$wf")"
+assert_eq "受け付けの判定（jq の test）を直に書かない" 0 "$(grep -cF 'select(.file | test(' "$wf")"
+assert_eq "Issue を直に作らない" 0 "$(grep -c 'gh issue create' "$wf")"
+assert_eq "受け付けに失敗したら、理由にして止める" 1 "$(grep -c '古くなる記述を確かめられませんでした' "$wf")"
+filter=$(line_of 'followups.sh" filter')
+merge=$(line_of 'gh pr merge "$PR"')
+issues=$(line_of 'followups.sh" issues')
+assert_eq "受け付けはマージより前、Issue はマージより後" yes \
+  "$([ -n "$filter" ] && [ -n "$merge" ] && [ -n "$issues" ] && [ "$filter" -lt "$merge" ] && [ "$merge" -lt "$issues" ] && echo yes || echo no)"
+assert_eq "プロンプトに、FOLLOWUP_EXTRA_RE で足したものも書くとある" 1 "$(grep -c 'FOLLOWUP_EXTRA_RE で足したもの' "$wf")"
 
 [ "$failures" -eq 0 ] || { echo "$failures 件失敗"; exit 1; }
 echo "すべて通りました"

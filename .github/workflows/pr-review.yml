@@ -177,6 +177,7 @@ jobs:
             ## 自動でマージしないファイル
             `.github/`、`claude/`（Claude Code のグローバルな設定。CLAUDE.md・スキル・権限・hooks など）、`.claude/`（このリポジトリでの Claude への指示）。
             「この PR で古くなる記述（followups）」に書くのは、これらのファイルの記述だけにする。
+            （.github/pr-review.conf の FOLLOWUP_EXTRA_RE で足したもの（サブディレクトリの CLAUDE.md など）があれば、それも書く。今は足していない）
             </repository>
 
             ## このレビューの材料
@@ -257,8 +258,14 @@ jobs:
             reasons+=("変更されたファイルとラベルを確かめられませんでした（[実行ログ]($RUN_URL)）")
           fi
 
-          # この PR で古くなる記述。自動でマージしないファイル（conf の PROTECTED_RE と同じ判定）のものだけを受け付ける（それ以外は、同じ PR で直せる）
-          followups=$(echo "$RESULT" | jq -c '[(.followups // [])[] | select(.file | test("^(\\.github/|\\.claude/|claude/)"))]')
+          # >>> pr-review 共通: followups-filter
+          # この PR で古くなる記述。受け付けるのは、自動でマージしないファイル（conf の PROTECTED_RE）と conf の FOLLOWUP_EXTRA_RE に当たるものだけ
+          # （それ以外は、同じ PR で直せる）。判定は共通の段の followups.sh にある。スクリプト自体が失敗したときは止める
+          if ! followups=$(printf '%s' "$RESULT" | bash "$PR_REVIEW_DIR/followups.sh" filter); then
+            followups='[]'
+            reasons+=("古くなる記述を確かめられませんでした（[実行ログ]($RUN_URL)）")
+          fi
+          # <<< pr-review 共通: followups-filter
 
           # タイトルをそのままコミットメッセージにする（コミットと PR のタイトルは同じ形式）。
           # レビューの途中で push されていたら、レビューしていないコードになるのでマージしない
@@ -266,24 +273,15 @@ jobs:
             reasons+=("マージに失敗しました（[実行ログ]($RUN_URL)）")
           fi
 
-          # 古くなった記述は、忘れないよう Issue にする。自動開発のあるリポジトリでは、任せないよう --label protected を足す
+          # >>> pr-review 共通: followups
+          # 古くなった記述は、忘れないよう、マージしたときに種類ごとの常設の Issue に追記する（なければ作る）。
+          # ラベルは conf の FOLLOWUP_LABEL と FOLLOWUP_SUBDIR_CLAUDE_LABEL で決める。処理は共通の段の followups.sh にある
           followup_note=""
-          if [ ${#reasons[@]} -eq 0 ] && [ "$(echo "$followups" | jq length)" -gt 0 ]; then
-            {
-              echo "PR #$PR のマージで、次の記述が古くなった（自動レビューの指摘）。"
-              echo "自動でマージしないファイルなので、PR #$PR とは別の PR で直す。直す前に、指摘が正しいかを今のコードで確かめる。"
-              echo
-              echo "$followups" | jq -r 'map("- [ ] `" + .file + "` " + .detail) | join("\n")'
-              echo
-              echo "---"
-              echo "自動レビュー（pr-review.yml）が作成"
-            } > "$RUNNER_TEMP/followup.md"
-            if issue_url=$(gh issue create --title "🤖 [docs] PR #$PR で古くなった記述を直す（CLAUDE.md など）" --body-file "$RUNNER_TEMP/followup.md"); then
-              followup_note="直す作業は、$issue_url に書きました。"
-            else
+          if [ ${#reasons[@]} -eq 0 ] && [ "$(printf '%s' "$followups" | jq length)" -gt 0 ]; then
+            followup_note=$(printf '%s' "$followups" | bash "$PR_REVIEW_DIR/followups.sh" issues) ||
               followup_note="Issue を作れませんでした（[実行ログ]($RUN_URL)）。この一覧から Issue を作ってください。 @$AUTHOR"
-            fi
           fi
+          # <<< pr-review 共通: followups
 
           # コメントは、結論 → 指摘 → 変更の内容 → 前回の指摘 の順に書く。中身のない節は出さない
           section() {
