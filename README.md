@@ -148,7 +148,7 @@ gh pr create
 プルリクエストは GitHub Actions（`.github/workflows/pr-review.yml`）で自動レビューされる。
 macOS で `make lint` と `tests/*.test.sh` を実行し、Claude が差分を読んで、問題がなければそのままマージする。
 判断が必要なときはマージせず、PR にコメントして作成者をメンションする。
-- Claude が従う共通の手順は reviewer スキル（非公開の `ysk1to/claude-auto-dev` の `skills/reviewer/SKILL.md`）で、ワークフローがその `main` から取得し、このリポジトリに固有の決まりと合わせてプロンプトに入れる。
+- Claude が従う共通の手順は reviewer スキル（非公開の `ysk1to/claude-auto-dev` の `skills/reviewer/SKILL.md`）で、ワークフローがその `main` から取得し、このリポジトリに固有の決まり（`.github/pr-review.md`）と合わせてプロンプトに入れる。プロンプトは、共通の段の `prompt.sh` が組み立てる。
   - PR でスキルを変えても、その PR のレビューには効かない。マージした時点で、このワークフローを使うすべてのリポジトリのレビューに効く。
   - マージの判定・マージ・結果のコメント・Issue を閉じる処理などの共通の段（`.github/pr-review/`）も、同じときに取得して動かす。このリポジトリの設定（守るファイルなど）は `.github/pr-review.conf` に書く。
   - スキルや共通の段を取得できないときは、レビューを動かさず、要確認（マージしない）にする。
