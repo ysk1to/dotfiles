@@ -54,11 +54,11 @@
 - ブランチの削除: プルリクエストがマージ済みだと `gh pr list --head <ブランチ> --state merged` で確かめたブランチは、指示がなくても手元から消してよい（`main` に切り替えて最新にしてから `git branch -D`、`git fetch --prune`）。リモートのブランチは、GitHub の「Automatically delete head branches」が有効ならマージ時に消える。それ以外のブランチの削除は、ユーザーの指示があったときだけ行う。
 
 ## 自動レビュー
-- 新しいリポジトリを作ったとき、またはワークフローがないリポジトリで開発を始めるときは、`.github/workflows/pr-review.yml` を導入する。雛形は claude-auto-dev（`ysk1to/claude-auto-dev`）の `.github/pr-review/template.yml` を `.github/workflows/pr-review.yml` に、`.github/pr-review/template.conf` を `.github/pr-review.conf` に写し、雛形の冒頭の手順と「変える:」の印に沿って次を変える。共通の枠（`# >>> pr-review 共通:` の印の間）は変えない。
-  - Lint とテストのステップ: そのリポジトリの標準コマンドにする（言語ごとの標準コマンドを参照）。OS 依存のコマンドがあればランナーを合わせる。
-  - レビューのプロンプトの `<repository>`（このリポジトリに固有のこと）: リポジトリの説明を書き換え、見ることに、リポジトリに載せてはいけないもの（データ、個人情報など）や独自の決まりを書く。共通の手順（進め方、判定の基準、結果の書き方など）は reviewer スキルにあり、ワークフローが claude-auto-dev から取得してプロンプトに入れるので、リポジトリごとには書かない。
-  - 自動でマージしない対象: `.github/` と、Claude への指示（`CLAUDE.md`・`.claude/` など）がある場所。`.github/pr-review.conf` の `PROTECTED_RE` と、プロンプトの「自動でマージしないファイル」を同じ対象にする。自動開発のあるリポジトリでは、作る Issue に `protected` を付ける。
-  - そのほかの conf の値（followups の Issue のラベル、Bot の PR のメンション先、デプロイなど）と、セルフホストランナー・Dependabot・デプロイを使うときに足すものは、雛形の説明に従う。
+- 新しいリポジトリを作ったとき、またはワークフローがないリポジトリで開発を始めるときは、`.github/workflows/pr-review.yml` を導入する。雛形は claude-auto-dev（`ysk1to/claude-auto-dev`）の `.github/pr-review/template.yml` を `.github/workflows/pr-review.yml` に、`.github/pr-review/template.conf` を `.github/pr-review.conf` に、`.github/pr-review/template.md` を `.github/pr-review.md` に写し、雛形の冒頭の手順と「変える:」の印に沿って次を変える。共通の枠（`# >>> pr-review 共通:` の印の間）は変えない。
+  - Lint とテストのステップ: そのリポジトリの標準コマンドにする（言語ごとの標準コマンドを参照）。OS 依存のコマンドがあればランナーを合わせる。実行する Lint とテストは、conf の `CHECKS_DESC` にも書く。
+  - `.github/pr-review.md`（レビューのプロンプトの `<repository>` に入る、このリポジトリに固有のこと）: 「（変える: …）」の書き込み欄を中身に置き換える。リポジトリの説明を書き、見ることに、リポジトリに載せてはいけないもの（データ、個人情報など）や独自の決まりを書く。共通の手順（進め方、判定の基準、結果の書き方など）は reviewer スキルにあり、ワークフローが claude-auto-dev から取得してプロンプトに入れるので、リポジトリごとには書かない。
+  - 自動でマージしない対象: `.github/` と、Claude への指示（`CLAUDE.md`・`.claude/` など）がある場所。`.github/pr-review.conf` の `PROTECTED_RE` と、`.github/pr-review.md` の「自動でマージしないファイル」を同じ対象にする。自動開発のあるリポジトリでは、作る Issue に `protected` を付ける。
+  - Dependabot の PR もレビューするときは、conf の `ALLOWED_BOTS` に `dependabot[bot]` を書く。そのほかの conf の値（followups の Issue のラベル、Bot の PR のメンション先、デプロイなど）と、セルフホストランナー・デプロイを使うときに足すものは、雛形の説明に従う。
 - 導入の PR を作ったら、Secret の `CLAUDE_CODE_OAUTH_TOKEN` と `REVIEWER_SKILL_DEPLOY_KEY` の登録を本人に頼む（OAuth トークンは `claude setup-token` で作り、`gh secret set CLAUDE_CODE_OAUTH_TOKEN -R <リポジトリ>` で登録。Dependabot があるリポジトリでは Dependabot 用にも）。導入の PR は `.github/` の変更なので、本人がマージする。
 - 試作や使い捨てのリポジトリでは導入しない。
 
