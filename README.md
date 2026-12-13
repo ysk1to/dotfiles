@@ -46,6 +46,7 @@ macOS用の設定ファイル管理リポジトリ
 - `bin/claude-context-guard` - Claude Codeのフック。コンテキストが自動圧縮に近づいたら（既定25万トークン）、圧縮前にNotionへ途中経過を記録するよう促す
 - `bin/claude-japanese-guard` - Claude CodeのStopフック。そのターンの応答の本文（コードの囲み・インラインのコード・URLを除く）が英語中心なら（英字40字以上で、日本語の文字が30%未満）止めて、日本語で書き直させる。止めたあとの書き直しでは止めない。しきい値は`CLAUDE_JAPANESE_MIN_LATIN`・`CLAUDE_JAPANESE_MIN_PERCENT`で変えられる
 - `bin/claude-signature-guard` - Claude CodeのPreToolUseフック（Bash）。`git commit`のメッセージの行の頭に`Co-Authored-By:`、`gh pr create`・`gh pr edit`の本文の行の頭に`Generated with Claude Code`があれば止める。`-F`・`--file`・`--body-file`で渡したファイルも見る。文の中で触れるだけなら止めない
+- `bin/claude-empty-body-guard` - Claude CodeのPreToolUseフック（Bash）。`gh issue edit`・`gh pr edit`の`--body-file`・`-F`のファイルが無いか空（空白だけ）のとき、`--body`・`-b`に空の文字列を渡したときに止める。`--body-file -`（標準入力）と変数を含むパスは止めない
 - `bin/claude-skill-install` - ほかの人が公開しているClaude Codeのスキルを、コミットを決めて`~/.claude/skills/`に置く。同じコミットが置いてあれば取得しない。自分が置いたのではないフォルダは置き換えない
 - `bin/claude-usage-refresh` - usage APIからプラン使用率を取得してキャッシュ（Claude Codeを起動していない間の利用もtmuxに反映する）。`--print`で、取得した時刻・週の枠の使った場所ごとの内訳・Fableが週の枠の何%を使ったかを足した要約を、1行のJSONで出す
 - `bin/tmux-claude-notify` - Claude Codeのフック。ペインの状態（許可待ち・完了・作業中）をtmuxに記録し、効果音を鳴らす

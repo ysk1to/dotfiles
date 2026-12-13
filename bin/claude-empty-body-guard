@@ -1,0 +1,54 @@
+#!/bin/bash
+# Claude Code の PreToolUse フック（Bash）から呼ばれ、gh issue edit・gh pr edit を空の本文で実行しようとしたら止める。
+# 本文の読み取りに失敗して空のファイルを --body-file に渡し、Issue の本文を消したことがあるため。
+# - --body-file・-F のファイルが無い、または空（空白だけを含む）
+# - --body・-b に空の文字列（'' か ""）を渡した
+# --body-file -（標準入力）と、変数を含むパスは判定できないので止めない。同じコマンドの中で先に書き込む（> や tee）ファイルも止めない。
+# 本文を変えない edit と、create は見ない。止めるときは終了コード 2 で、理由を標準エラーに出す
+
+input=$(cat)
+command=$(echo "$input" | jq -r '.tool_input.command // empty')
+cwd=$(echo "$input" | jq -r '.cwd // empty')
+[ -n "$command" ] || exit 0
+
+segments=$(echo "$command" | grep -oE 'gh[[:space:]]+(issue|pr)[[:space:]]+edit([[:space:]][^;&|]*)?')
+[ -n "$segments" ] || exit 0
+
+block() {
+  echo "$1
+本文が空のまま edit すると、Issue や PR の本文が消えます。本文を読み取れているかを確かめてから、もう一度実行してください。" >&2
+  exit 2
+}
+
+if echo "$segments" | grep -qE -- "(^|[[:space:]])(--body|-b)(=|[[:space:]]+)(''|\"\")([[:space:]]|$)"; then
+  block '--body に空の文字列を渡しています。'
+fi
+
+# 同じコマンドの中で書き込むファイルかを見るため、引用符を外したコマンドを用意する
+unquoted=${command//\"/}
+unquoted=${unquoted//\'/}
+
+# ファイルの相対パスは、セッションのディレクトリから読む
+if [ -n "$cwd" ]; then cd "$cwd" 2> /dev/null || true; fi
+while IFS= read -r file; do
+  [ -n "$file" ] || continue
+  file=${file#\"}
+  file=${file%\"}
+  file=${file#\'}
+  file=${file%\'}
+  [ "$file" = - ] && continue
+  [[ $file == *'$'* || $file == *'`'* ]] && continue
+  written=no
+  for prefix in '>' '> ' '>|' '>| ' 'tee ' 'tee -a '; do
+    [[ $unquoted == *"$prefix$file"* ]] && written=yes
+  done
+  [ "$written" = yes ] && continue
+  if [ ! -f "$file" ]; then
+    block "本文のファイルがありません: ${file}"
+  elif ! grep -q '[^[:space:]]' "$file"; then
+    block "本文のファイルが空です: ${file}"
+  fi
+done < <(echo "$segments" | grep -oE -- "(^|[[:space:]])(-F|--body-file)(=|[[:space:]]+)(\"[^\"]*\"|'[^']*'|[^[:space:]]+)" |
+  sed -E 's/^[[:space:]]*(-F|--body-file)(=|[[:space:]]+)//')
+
+exit 0

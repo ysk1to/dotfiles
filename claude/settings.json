@@ -82,6 +82,11 @@
             "type": "command",
             "command": "~/bin/claude-signature-guard",
             "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "~/bin/claude-empty-body-guard",
+            "timeout": 5
           }
         ]
       }
