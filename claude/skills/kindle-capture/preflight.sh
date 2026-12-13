@@ -17,7 +17,9 @@ fi
 
 # ページ送りのキー操作には、実行元アプリのアクセシビリティ許可が必要。
 # 許可がないとウィンドウ属性の取得が -25211 で失敗する（ウィンドウがないだけなら -1719）
-if osascript -e "tell application \"System Events\" to get position of front window of (first process whose bundle identifier is \"$BUNDLE_ID\")" 2>&1 | grep -q -- '-25211'; then
+# grep -q をパイプでつなぐと pipefail のときに終了コードが揺れる（shellcheck SC2337）ので、出力を変数に受けてから見る
+window_check=$(osascript -e "tell application \"System Events\" to get position of front window of (first process whose bundle identifier is \"$BUNDLE_ID\")" 2>&1 || true)
+if grep -q -- '-25211' <<<"$window_check"; then
 	echo "accessibility=ng"
 else
 	echo "accessibility=ok"
