@@ -57,7 +57,7 @@
 - 新しいリポジトリを作ったとき、またはワークフローがないリポジトリで開発を始めるときは、`.github/workflows/pr-review.yml` を導入する。雛形は claude-auto-dev（`ysk1to/claude-auto-dev`）の `.github/pr-review/template.yml` を `.github/workflows/pr-review.yml` に、`.github/pr-review/template.conf` を `.github/pr-review.conf` に、`.github/pr-review/template.md` を `.github/pr-review.md` に写し、雛形の冒頭の手順と「変える:」の印に沿って次を変える。共通の枠（`# >>> pr-review 共通:` の印の間）は変えない。
   - Lint とテストのステップ: そのリポジトリの標準コマンドにする（言語ごとの標準コマンドを参照）。OS 依存のコマンドがあればランナーを合わせる。実行する Lint とテストは、conf の `CHECKS_DESC` にも書く。
   - `.github/pr-review.md`（レビューのプロンプトの `<repository>` に入る、このリポジトリに固有のこと）: 「（変える: …）」の書き込み欄を中身に置き換える。リポジトリの説明を書き、見ることに、リポジトリに載せてはいけないもの（データ、個人情報など）や独自の決まりを書く。共通の手順（進め方、判定の基準、結果の書き方など）は reviewer スキルにあり、ワークフローが claude-auto-dev から取得してプロンプトに入れるので、リポジトリごとには書かない。
-  - 自動でマージしない対象: `.github/` と、Claude への指示（`CLAUDE.md`・`.claude/` など）がある場所。`.github/pr-review.conf` の `PROTECTED_RE` と、`.github/pr-review.md` の「自動でマージしないファイル」を同じ対象にする。自動開発のあるリポジトリでは、作る Issue に `protected` を付ける。
+  - 自動でマージしない対象: 既定は `.github/` と、Claude への指示（`CLAUDE.md`・`.claude/` など）がある場所。自動開発で自走させるリポジトリは、共通の決まりが claude-auto-dev にあるので、`.github/workflows/pr-review.yml` と `.github/pr-review.conf` の2つだけにする（本人と進めるリポジトリは既定のまま）。`.github/pr-review.conf` の `PROTECTED_RE` と、`.github/pr-review.md` の「自動でマージしないファイル」を同じ対象にする。自動開発のあるリポジトリでは、`PROTECTED_RE` に当たるファイルを変える Issue に `protected` を付ける。
   - Dependabot の PR もレビューするときは、conf の `ALLOWED_BOTS` に `dependabot[bot]` を書く。そのほかの conf の値（followups の Issue のラベル、Bot の PR のメンション先、デプロイなど）と、セルフホストランナー・デプロイを使うときに足すものは、雛形の説明に従う。
 - 導入の PR を作ったら、Secret の `CLAUDE_CODE_OAUTH_TOKEN` と `REVIEWER_SKILL_DEPLOY_KEY` の登録を本人に頼む（OAuth トークンは `claude setup-token` で作り、`gh secret set CLAUDE_CODE_OAUTH_TOKEN -R <リポジトリ>` で登録。Dependabot があるリポジトリでは Dependabot 用にも）。導入の PR は `.github/` の変更なので、本人がマージする。
 - 試作や使い捨てのリポジトリでは導入しない。
@@ -69,8 +69,8 @@
   - マージされなかったとき: PushNotification でユーザーに通知し（例: `PR #3 要確認: テスト不足の指摘`）、コメントの指摘の要点を伝える。指摘への対応は、ユーザーの判断を聞いてから行う。
 - 指摘に対応して push すると、もう一度レビューが走る。そのときも同じように待って結果を伝える。
   - 再レビューも PR 全体を見直すが、前回のレビューのコメントを受け取り、前回の指摘が直ったかを、コメントの「前回の指摘」の節に書く。結果を伝えるときは、残っている指摘と新しい指摘を中心にする。
-- 自動でマージさせたくないプルリクエストには、`no-auto-merge` ラベルを付ける。`.github/`・`CLAUDE.md`・`.claude/` を変える PR は、ワークフローが自動ではマージしない。
-- ワークフローが自動でマージしないファイル（`.github/`・`CLAUDE.md`・`.claude/` など。対象は、各リポジトリの `.github/pr-review.conf` の `PROTECTED_RE` で決まる）を変えるときは、ほかの変更と同じ PR に入れず、別の PR に分ける。1つでも入っていると、PR 全体が自動でマージされないため。
+- 自動でマージさせたくないプルリクエストには、`no-auto-merge` ラベルを付ける。守るファイル（各リポジトリの `.github/pr-review.conf` の `PROTECTED_RE` に当たるファイル）を変える PR は、ワークフローが自動ではマージしない。
+- ワークフローが自動でマージしないファイル（各リポジトリの `.github/pr-review.conf` の `PROTECTED_RE` で決まる。既定は `.github/`・`CLAUDE.md`・`.claude/` など）を変えるときは、ほかの変更と同じ PR に入れず、別の PR に分ける。1つでも入っていると、PR 全体が自動でマージされないため。
   - 分けた PR を先に出し、ユーザーにマージしてもらう。CI や手順の変更を先に入れておくと、本体の PR はそれを使ってレビューされる。
   - 本体の PR は、分けた PR がマージされてから、最新の `main` の上で作る。
   - 本体の変更で、これらのファイルの記述（`CLAUDE.md` の説明など）が古くなるだけのときは、本体の PR を先に出してよい。自動レビューは止めずにマージする。古くなった記述は、自動レビューがマージのあとに常設の Issue（「古くなった記述を直す」の Issue。なければ作る）に追記するので、その Issue を別の PR で直す。
