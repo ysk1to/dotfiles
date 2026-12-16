@@ -95,6 +95,15 @@ cached "$(check '.name = "aaa x" | .status = "grace"')" "$(check '.name = "bbb y
 assert_eq "複数あれば、down を先に並べる" "🌐 🔴 bbb  🔴 ddd  ⏰ aaa" "$(show)"
 
 setup
+cached "$(check '.name = "sumai-hojokin daily" | .status = "down"')" "$(check '.name = "sumai-hojokin weekly" | .status = "down"')"
+assert_eq "同じ印と同じ略称の組は1つにまとめる" "🌐 🔴 sum" "$(show)"
+
+setup
+cached "$(check '.name = "sumai-hojokin daily" | .status = "down"')" "$(check '.name = "sumai-hojokin weekly" | .status = "grace"')" \
+  "$(check '.name = "aaa x" | .status = "down"')" "$(check '.name = "sumai-hojokin monthly" | .status = "down"')"
+assert_eq "印か略称が違えば別に出し、まとめても並びは変えない" "🌐 🔴 sum  🔴 aaa  ⏰ sum" "$(show)"
+
+setup
 mkdir -p "$CLAUDE_AUTO_DEV_CONFIG_DIR"
 printf 'keibai-archive kbi\nmy-app app\n' > "$CLAUDE_AUTO_DEV_CONFIG_DIR/labels"
 cached "$(check '.name = "keibai-archive daily" | .status = "down"')" "$(check '.name = "akiya-archive daily" | .status = "grace"')"

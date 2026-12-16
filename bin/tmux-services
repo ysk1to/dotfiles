@@ -3,6 +3,7 @@
 # Healthchecks.io のチェック（毎日の実行）と、UptimeRobot のモニター（サイトの死活）を読む。
 # 例: 🌐 ✓ / 🌐 🚫 kei  🔴 kbi  ⏰ aki / 🌐 ✓  ❓
 #   すべて正常なら ✓。落ちたモニターは 🚫、down のチェックは 🔴、grace（遅れ）のチェックは ⏰ と略称を、この順に並べる
+#   同じ印と同じ略称の組（例: 同じリポジトリの2つのチェックが down）は1つにまとめる（--popup はチェックごとに出す）
 #   チェックは new・paused を数えない。モニターは status の 8（落ちていそう）・9（落ちた）を 🚫 にし、0（paused）・1（まだ確かめていない）は数えない
 #   略称はチェック名・モニター名の最初の語（モニターは最初の . より前）を $CLAUDE_AUTO_DEV_CONFIG_DIR/labels
 #   （「リポジトリ名 略称」を1行1つ）で引き、なければ先頭3文字
@@ -103,4 +104,5 @@ jq -r --arg labels "$labels" --arg mark "$mark" '
   [(.[] | select(.source == "uptimerobot" and (.status == 8 or .status == 9)) | "🚫 \(short(true))"),
     (.[] | select(.source != "uptimerobot" and .status == "down") | "🔴 \(short(false))"),
     (.[] | select(.source != "uptimerobot" and .status == "grace") | "⏰ \(short(false))")]
+  | reduce .[] as $x ([]; if index([$x]) then . else . + [$x] end)
   | "🌐 " + (if length == 0 then "✓" else join("  ") end) + $mark' "$cache" 2>/dev/null
