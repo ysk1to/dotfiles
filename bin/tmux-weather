@@ -6,30 +6,46 @@
 #   地点を省略したときは TMUX_WEATHER_LOCATION を使う（~/.zprofile.local などに書き、リポジトリには書かない）
 #   どちらもなければ wttr.in が IP から地点を推定する
 # キャッシュの有効期間は TMUX_WEATHER_TTL（秒、既定 1800）で変更できる
+# 取り直しに失敗したら前のキャッシュを出す。キャッシュが TMUX_WEATHER_STALE（秒、既定 7200）より古ければ ❓ を添える
+# 取り直しを始めた時刻を記録し、失敗が続いても有効期間のあいだは取り直さない（オフラインで status-interval ごとに待たせない）
 
 location="${1:-${TMUX_WEATHER_LOCATION:-}}"
 ttl="${TMUX_WEATHER_TTL:-1800}"
+stale="${TMUX_WEATHER_STALE:-7200}"
 fetch="${TMUX_WEATHER_FETCH:-curl -fsS --max-time 5}"
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/tmux-weather-${location:-auto}.txt"
+
+stamp="$cache.checked"
 
 # 地名（先頭の「…: 」）を除く。前の形（地名つき）のキャッシュもこれを通して出す
 strip_location() { sed 's/^[^:]*: //'; }
 
-# キャッシュが有効期間内ならそのまま使う
-if [ -f "$cache" ] && [ $(( $(date +%s) - $(stat -f %m "$cache") )) -lt "$ttl" ]; then
-  strip_location < "$cache"
+age() { echo $(($(date +%s) - $(stat -f %m "$1" 2>/dev/null || echo 0))); }
+
+# キャッシュを出す。古ければ ❓ を添える
+print_cache() {
+  [ -f "$cache" ] || return 0
+  local mark=
+  if [ "$(age "$cache")" -ge "$stale" ]; then mark="  ❓"; fi
+  echo "$(strip_location < "$cache")$mark"
+}
+
+# キャッシュが有効期間内か、前に取り直しを始めてから有効期間がたっていなければ、キャッシュを使う
+if [ "$(age "$cache")" -lt "$ttl" ] || [ "$(age "$stamp")" -lt "$ttl" ]; then
+  print_cache
   exit 0
 fi
 
+mkdir -p "$(dirname "$cache")"
+touch "$stamp"
 weather=$($fetch "https://wttr.in/$location?format=3" 2>/dev/null)
 
 # 取得に失敗したら古いキャッシュを出す（オフライン時に空にしない）
 if [ -z "$weather" ] || [[ "$weather" == *"Unknown"* ]]; then
-  [ -f "$cache" ] && strip_location < "$cache"
+  print_cache
   exit 0
 fi
 
 weather=$(strip_location <<< "$weather")
-mkdir -p "$(dirname "$cache")"
 echo "$weather" > "$cache.tmp" && mv "$cache.tmp" "$cache"
 echo "$weather"
