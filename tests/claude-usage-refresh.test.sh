@@ -152,11 +152,15 @@ CLAUDE_USAGE_REFRESH="touch $marker" "$bin/tmux-claude-usage" > /dev/null
 sleep 0.5
 assert_eq "61分前の確認なら更新する" "yes" "$([ -f "$marker" ] && echo yes || echo no)"
 
+# ここから tmux-claude-usage の表示。リセットの時刻がずれないよう、時間帯を UTC に固定する
+# （9999999999 は UTC で 2286-11-20 土曜 17:46）
+export TZ=UTC
+
 # キャッシュに Fable の枠があれば、7d の後ろに表示する
 setup
 echo '{"seven_day_fable":{"used_percentage":35,"resets_at":9999999999}}' > "$cache"
 assert_eq "Fable の使用率を表示する" \
-  '📆 7d -- 🐉 Fable #[fg=colour120]▰▱▱▱▱ #[bold]35%#[nobold,fg=default]' \
+  '📆 7d -- 🐉 Fable #[fg=colour120]▰▰▱▱▱ #[bold]35%#[nobold,fg=default]' \
   "$(CLAUDE_USAGE_REFRESH=true "$bin/tmux-claude-usage")"
 
 # Fable の枠がなければ、区画を出さない
@@ -175,21 +179,21 @@ assert_eq "期限の過ぎた Fable の枠は表示しない" '📆 7d --' \
 setup
 echo '{"five_hour":{"used_percentage":5,"resets_at":1},"seven_day":{"used_percentage":6,"resets_at":9999999999}}' > "$cache"
 assert_eq "5時間の枠がキャッシュにあれば 5h を表示する" \
-  '⏳ 5h -- 📆 7d #[fg=colour120]▱▱▱▱▱ #[bold]6%#[nobold,fg=default]' \
+  '⏳ 5h -- 📆 7d #[fg=colour120]▰▱▱▱▱ #[bold]6%#[nobold,fg=default] #[fg=colour248]↻Sat 17:46#[fg=default]' \
   "$(CLAUDE_USAGE_REFRESH=true "$bin/tmux-claude-usage")"
 
 # 5時間の枠がないプランでは、キャッシュに five_hour がない。5h の区画を出さない
 setup
 echo '{"seven_day":{"used_percentage":6,"resets_at":9999999999},"seven_day_fable":{"used_percentage":2,"resets_at":9999999999}}' > "$cache"
 assert_eq "5時間の枠がキャッシュになければ 5h を表示しない" \
-  '📆 7d #[fg=colour120]▱▱▱▱▱ #[bold]6%#[nobold,fg=default] 🐉 Fable #[fg=colour120]▱▱▱▱▱ #[bold]2%#[nobold,fg=default]' \
+  '📆 7d #[fg=colour120]▰▱▱▱▱ #[bold]6%#[nobold,fg=default] #[fg=colour248]↻Sat 17:46#[fg=default] 🐉 Fable #[fg=colour120]▰▱▱▱▱ #[bold]2%#[nobold,fg=default]' \
   "$(CLAUDE_USAGE_REFRESH=true "$bin/tmux-claude-usage")"
 
 # claude-statusline は rate_limits をそのまま書くので、five_hour が null で入ることもある。ないものとして扱う
 setup
 echo '{"five_hour":null,"seven_day":{"used_percentage":6,"resets_at":9999999999}}' > "$cache"
 assert_eq "5時間の枠が null なら 5h を表示しない" \
-  '📆 7d #[fg=colour120]▱▱▱▱▱ #[bold]6%#[nobold,fg=default]' \
+  '📆 7d #[fg=colour120]▰▱▱▱▱ #[bold]6%#[nobold,fg=default] #[fg=colour248]↻Sat 17:46#[fg=default]' \
   "$(CLAUDE_USAGE_REFRESH=true "$bin/tmux-claude-usage")"
 
 # キャッシュがないときも 5h を出さない
@@ -197,6 +201,48 @@ setup
 touch "$cache.checked"
 assert_eq "キャッシュがなければ 7d だけを -- で表示する" '📆 7d --' \
   "$(CLAUDE_USAGE_REFRESH=true "$bin/tmux-claude-usage")"
+
+# 棒は5マスで、マスの数は切り上げ。0% のときだけ空にする
+for case in "0 ▱▱▱▱▱ colour120" "6 ▰▱▱▱▱ colour120" "47 ▰▰▰▱▱ colour120" "83 ▰▰▰▰▰ colour203" "100 ▰▰▰▰▰ colour203"; do
+  set -- $case
+  setup
+  echo "{\"seven_day\":{\"used_percentage\":$1,\"resets_at\":9999999999}}" > "$cache"
+  assert_eq "$1% の棒は $2" \
+    "📆 7d #[fg=$3]$2 #[bold]$1%#[nobold,fg=default] #[fg=colour248]↻Sat 17:46#[fg=default]" \
+    "$(CLAUDE_USAGE_REFRESH=true "$bin/tmux-claude-usage")"
+done
+
+# 週の枠のリセットの曜日は、ロケールによらず英語で出す
+setup
+echo '{"seven_day":{"used_percentage":6,"resets_at":4102444800}}' > "$cache"
+assert_eq "日本語のロケールでも曜日を英語で出す" \
+  '📆 7d #[fg=colour120]▰▱▱▱▱ #[bold]6%#[nobold,fg=default] #[fg=colour248]↻Fri 00:00#[fg=default]' \
+  "$(LC_ALL=ja_JP.UTF-8 TZ=UTC CLAUDE_USAGE_REFRESH=true "$bin/tmux-claude-usage")"
+
+# 5時間の枠があるときの ↻ は今までどおり時刻だけ
+setup
+echo '{"five_hour":{"used_percentage":42,"resets_at":9999999999},"seven_day":{"used_percentage":18,"resets_at":4102444800}}' > "$cache"
+assert_eq "5時間の枠の ↻ は時刻だけで、7d の ↻ は曜日つき" \
+  '⏳ 5h #[fg=colour120]▰▰▰▱▱ #[bold]42%#[nobold,fg=default] #[fg=colour248]↻17:46#[fg=default] 📆 7d #[fg=colour120]▰▱▱▱▱ #[bold]18%#[nobold,fg=default] #[fg=colour248]↻Fri 00:00#[fg=default]' \
+  "$(CLAUDE_USAGE_REFRESH=true "$bin/tmux-claude-usage")"
+
+# キャッシュが TMUX_USAGE_STALE 秒より古ければ、末尾に ❓ を添える
+setup
+touch "$cache.checked"
+echo '{"seven_day":{"used_percentage":6,"resets_at":9999999999}}' > "$cache"
+touch -t "$(date -v-3H +%Y%m%d%H%M.%S)" "$cache"
+assert_eq "古いキャッシュには ❓ を添える" \
+  '📆 7d #[fg=colour120]▰▱▱▱▱ #[bold]6%#[nobold,fg=default] #[fg=colour248]↻Sat 17:46#[fg=default]  ❓' \
+  "$(CLAUDE_USAGE_REFRESH=true "$bin/tmux-claude-usage")"
+
+# 古さの境目は TMUX_USAGE_STALE で変えられる
+touch -t "$(date -v-10M +%Y%m%d%H%M.%S)" "$cache"
+assert_eq "TMUX_USAGE_STALE より新しければ ❓ を出さない" \
+  '📆 7d #[fg=colour120]▰▱▱▱▱ #[bold]6%#[nobold,fg=default] #[fg=colour248]↻Sat 17:46#[fg=default]' \
+  "$(TMUX_USAGE_STALE=3600 CLAUDE_USAGE_REFRESH=true "$bin/tmux-claude-usage")"
+assert_eq "TMUX_USAGE_STALE より古ければ ❓ を出す" \
+  '📆 7d #[fg=colour120]▰▱▱▱▱ #[bold]6%#[nobold,fg=default] #[fg=colour248]↻Sat 17:46#[fg=default]  ❓' \
+  "$(TMUX_USAGE_STALE=300 CLAUDE_USAGE_REFRESH=true "$bin/tmux-claude-usage")"
 
 if [ "$failures" -ne 0 ]; then
   echo "$failures failed"
