@@ -84,6 +84,34 @@ assert_eq "--print でも、キャッシュには内訳を書かない" \
 setup
 assert_eq "--print がなければ、何も出さない" "" "$(CLAUDE_USAGE_FETCH="echo '$api_response_full'" "$bin/claude-usage-refresh")"
 
+# プランに5時間の枠がないと five_hour が null になる。ある枠だけを書き、five_hour のキーは出さない
+api_response_no_five_hour='{
+  "five_hour": null,
+  "seven_day": {"utilization": 6.0, "resets_at": "2026-11-21T12:00:00.368963+00:00"},
+  "limits": [
+    {"kind": "weekly_scoped", "percent": 2, "resets_at": "2026-11-21T12:00:00.687188+00:00",
+     "scope": {"model": {"id": null, "display_name": "Fable"}, "surface": null}}
+  ]
+}'
+setup
+CLAUDE_USAGE_FETCH="echo '$api_response_no_five_hour'" "$bin/claude-usage-refresh"
+assert_eq "five_hour が null でも 0 で終わる" "0" "$?"
+assert_eq "five_hour が null なら、ある枠だけをキャッシュに書く" \
+  '{"seven_day":{"used_percentage":6,"resets_at":1795262400},"seven_day_fable":{"used_percentage":2,"resets_at":1795262400}}' \
+  "$(cat "$cache" 2>/dev/null)"
+setup
+out=$(CLAUDE_USAGE_FETCH="echo '$api_response_no_five_hour'" "$bin/claude-usage-refresh" --print)
+assert_eq "five_hour が null なら、--print の要約にも five_hour を出さない" \
+  '{"seven_day":{"used_percentage":6,"resets_at":1795262400},"seven_day_fable":{"used_percentage":2,"resets_at":1795262400},"breakdown":{}}' \
+  "$(jq -c 'del(.at)' <<< "$out")"
+
+# five_hour のキーそのものがなくても同じ
+setup
+CLAUDE_USAGE_FETCH="echo '{\"seven_day\": {\"utilization\": 6.0, \"resets_at\": \"2026-11-21T12:00:00+00:00\"}}'" "$bin/claude-usage-refresh"
+assert_eq "five_hour がなければ、ある枠だけをキャッシュに書く" \
+  '{"seven_day":{"used_percentage":6,"resets_at":1795262400}}' \
+  "$(cat "$cache" 2>/dev/null)"
+
 # 取得に失敗したときは既存のキャッシュを残す
 setup
 echo '{"five_hour":{"used_percentage":1,"resets_at":1}}' > "$cache"
@@ -128,19 +156,46 @@ assert_eq "61分前の確認なら更新する" "yes" "$([ -f "$marker" ] && ech
 setup
 echo '{"seven_day_fable":{"used_percentage":35,"resets_at":9999999999}}' > "$cache"
 assert_eq "Fable の使用率を表示する" \
-  '⏳ 5h -- 📆 7d -- 🐉 Fable #[fg=colour120]▰▱▱▱▱ #[bold]35%#[nobold,fg=default]' \
+  '📆 7d -- 🐉 Fable #[fg=colour120]▰▱▱▱▱ #[bold]35%#[nobold,fg=default]' \
   "$(CLAUDE_USAGE_REFRESH=true "$bin/tmux-claude-usage")"
 
 # Fable の枠がなければ、区画を出さない
 setup
 echo '{}' > "$cache"
-assert_eq "Fable の枠がなければ表示しない" '⏳ 5h -- 📆 7d --' \
+assert_eq "Fable の枠がなければ表示しない" '📆 7d --' \
   "$(CLAUDE_USAGE_REFRESH=true "$bin/tmux-claude-usage")"
 
 # リセットの時刻を過ぎた Fable の枠は表示しない
 setup
 echo '{"seven_day_fable":{"used_percentage":35,"resets_at":1}}' > "$cache"
-assert_eq "期限の過ぎた Fable の枠は表示しない" '⏳ 5h -- 📆 7d --' \
+assert_eq "期限の過ぎた Fable の枠は表示しない" '📆 7d --' \
+  "$(CLAUDE_USAGE_REFRESH=true "$bin/tmux-claude-usage")"
+
+# キャッシュに5時間の枠があれば、期限が過ぎていても 5h の区画を出す
+setup
+echo '{"five_hour":{"used_percentage":5,"resets_at":1},"seven_day":{"used_percentage":6,"resets_at":9999999999}}' > "$cache"
+assert_eq "5時間の枠がキャッシュにあれば 5h を表示する" \
+  '⏳ 5h -- 📆 7d #[fg=colour120]▱▱▱▱▱ #[bold]6%#[nobold,fg=default]' \
+  "$(CLAUDE_USAGE_REFRESH=true "$bin/tmux-claude-usage")"
+
+# 5時間の枠がないプランでは、キャッシュに five_hour がない。5h の区画を出さない
+setup
+echo '{"seven_day":{"used_percentage":6,"resets_at":9999999999},"seven_day_fable":{"used_percentage":2,"resets_at":9999999999}}' > "$cache"
+assert_eq "5時間の枠がキャッシュになければ 5h を表示しない" \
+  '📆 7d #[fg=colour120]▱▱▱▱▱ #[bold]6%#[nobold,fg=default] 🐉 Fable #[fg=colour120]▱▱▱▱▱ #[bold]2%#[nobold,fg=default]' \
+  "$(CLAUDE_USAGE_REFRESH=true "$bin/tmux-claude-usage")"
+
+# claude-statusline は rate_limits をそのまま書くので、five_hour が null で入ることもある。ないものとして扱う
+setup
+echo '{"five_hour":null,"seven_day":{"used_percentage":6,"resets_at":9999999999}}' > "$cache"
+assert_eq "5時間の枠が null なら 5h を表示しない" \
+  '📆 7d #[fg=colour120]▱▱▱▱▱ #[bold]6%#[nobold,fg=default]' \
+  "$(CLAUDE_USAGE_REFRESH=true "$bin/tmux-claude-usage")"
+
+# キャッシュがないときも 5h を出さない
+setup
+touch "$cache.checked"
+assert_eq "キャッシュがなければ 7d だけを -- で表示する" '📆 7d --' \
   "$(CLAUDE_USAGE_REFRESH=true "$bin/tmux-claude-usage")"
 
 if [ "$failures" -ne 0 ]; then
