@@ -26,7 +26,9 @@ jobs:
     # 下書きと、ほかのリポジトリからの PR は対象外
     if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: macos-latest
-    timeout-minutes: 15
+    # Lint・テストの時間切れは、ジョブではなくステップに付ける。ジョブの時間切れは、ランナーが付くのを待つ時間も数えるため。
+    # ジョブには、ランナーを待つ時間の上限だけを残す（既定の 360分は長すぎる）
+    timeout-minutes: 60
     permissions:
       contents: read
     outputs:
@@ -35,9 +37,11 @@ jobs:
       checks_reached: ${{ steps.test.outputs.reached }}
     steps:
       - uses: actions/checkout@v6
+        timeout-minutes: 5
 
       - name: Lint とテスト
         id: test
+        timeout-minutes: 15
         # 落ちたら test ジョブを赤にする。review ジョブは if: always() で動き、outputs.outcome で結果を受け取ってマージを止める
         run: |
           set -e

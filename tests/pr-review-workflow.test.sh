@@ -38,6 +38,14 @@ for script in merge-blockers.sh reasons.sh followups.sh; do
   assert_eq "$script を直に呼ばない（decide.sh が呼ぶ）" 0 "$(grep -c "PR_REVIEW_DIR/$script" "$wf")"
 done
 assert_eq "YAML から gh pr merge を呼ばない" 0 "$(grep -c 'gh pr merge' "$wf")"
+
+# test ジョブの時間切れはステップに付ける。ジョブの時間切れは、ランナーが付くのを待つ時間も数えるため。
+# ジョブにはランナーを待つ上限（60分）だけを残す（claude-auto-dev の雛形と同じ形。claude-auto-dev #321）
+test_job=$(sed -n '/^  test:/,/^  review:/p' "$wf")
+assert_eq "test ジョブの上限はランナーを待つ時間の 60分" 1 "$(grep -c '^    timeout-minutes: 60$' <<< "$test_job")"
+assert_eq "test ジョブに 15分の時間切れを付けない" 0 "$(grep -c '^    timeout-minutes: 15$' <<< "$test_job")"
+assert_eq "checkout に 5分の時間切れを付ける" 1 "$(grep -A1 'uses: actions/checkout' <<< "$test_job" | grep -c 'timeout-minutes: 5$')"
+assert_eq "「Lint とテスト」のステップに 15分の時間切れを付ける" 1 "$(sed -n '/name: Lint とテスト/,/run:/p' <<< "$test_job" | grep -c 'timeout-minutes: 15$')"
 assert_eq "YAML から Issue を閉じない" 0 "$(grep -c 'gh issue close' "$wf")"
 assert_eq "YAML から Issue を作らない" 0 "$(grep -c 'gh issue create' "$wf")"
 assert_eq "YAML からワークフローを起動しない" 0 "$(grep -c 'gh workflow run' "$wf")"
