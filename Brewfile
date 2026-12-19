@@ -38,7 +38,7 @@ brew "ffmpeg"
 brew "ghostscript"
 brew "imagemagick"
 brew "poppler"
-brew "whisper-cpp"
+brew "whisper.cpp"
 brew "yt-dlp"
 
 # -- その他 ----------------------------------------------------------------------

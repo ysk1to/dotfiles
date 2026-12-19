@@ -1,0 +1,72 @@
+#!/bin/bash
+# 使い方: voice-draft-live <区切りのフォルダ> <whisper のモデル>
+# bin/voice-draft が録音中に裏で動かし、止めるときに SIGTERM を送る。標準エラー出力（端末）に次を出す。
+#   - 経過の時間と声の大きさのメーター（例「録音中 0:42 ▁▃▆▃▁」）。同じ行を書き換える
+#   - 区切りの WAV が閉じるごとに whisper-cli で文字にしたもの。経過の行の上に順に足す
+# 区切りのフォルダには、録音の ffmpeg が次を書く。
+#   segments.list  閉じた区切りの WAV の名前（1行に1つ。ffmpeg の -segment_list）
+#   levels.txt     0.1秒ごとの声の大きさ（astats の RMS_level を ametadata で書いたもの）
+# 区切りの文字起こしは確認のための表示だけに使う。原稿は、止めたあとに全体の WAV から作る。
+# 文字起こしが録音に追いつかなくても録音は止めず、遅れた分は順に出す。止めたら残りは捨てる
+
+if [ $# -ne 2 ]; then
+  echo "使い方: voice-draft-live <区切りのフォルダ> <whisper のモデル>" >&2
+  exit 2
+fi
+dir="$1"
+model="$2"
+list="$dir/segments.list"
+levels="$dir/levels.txt"
+texts="$dir/texts.txt"
+: > "$texts"
+
+# 区切りを1つずつ文字にして texts.txt に1行ずつ足す。文字にした区切りの WAV は消す
+transcribe() {
+  local done=0 name base text wp=""
+  trap 'kill "$wp" 2> /dev/null; exit 0' TERM
+  while :; do
+    name=$(sed -n "$((done + 1))p" "$list" 2> /dev/null)
+    if [ -z "$name" ]; then
+      sleep 0.2
+      continue
+    fi
+    base="$dir/${name%.wav}"
+    # wait は trap で抜けられるので、whisper-cli を裏で動かして待つ（止めるときにすぐ終わらせる）
+    whisper-cli -m "$model" -l ja -nt -np -otxt -of "$base" -f "$dir/$name" > /dev/null 2>&1 &
+    wp=$!
+    wait "$wp"
+    # whisper は行の頭に空白を入れ、区切りの中でも行を分けるので、つないで1行にする
+    text=$(sed 's/^[[:space:]]*//; s/[[:space:]]*$//' "$base.txt" 2> /dev/null | tr -d '\n')
+    [ -n "$text" ] && printf '%s\n' "$text" >> "$texts"
+    rm -f "$dir/$name" "$base.txt"
+    done=$((done + 1))
+  done
+}
+
+# 直近10個（約1秒分）の声の大きさを ▁〜█ で表す。-60dB 以下は ▁、0dB は █
+meter() {
+  tail -n 20 "$levels" 2> /dev/null | sed -n 's/^lavfi\.astats\.Overall\.RMS_level=//p' | tail -n 10 |
+    awk 'BEGIN { split("▁ ▂ ▃ ▄ ▅ ▆ ▇ █", b, " ") }
+      { db = ($0 ~ /inf|nan/) ? -60 : $0 + 0
+        i = int((db + 60) / 60 * 8); if (i < 0) i = 0; if (i > 7) i = 7
+        printf "%s", b[i + 1] }'
+}
+
+transcribe &
+worker=$!
+trap 'kill "$worker" 2> /dev/null; wait "$worker" 2> /dev/null; printf "\r\033[K" >&2; exit 0' TERM
+
+shown=0
+SECONDS=0
+while :; do
+  total=$(wc -l < "$texts" | tr -d ' ')
+  if [ "$total" -gt "$shown" ]; then
+    # 経過の行を消して文字起こしを足し、その下に経過の行を書き直す
+    sed -n "$((shown + 1)),${total}p" "$texts" | while IFS= read -r line; do
+      printf '\r\033[K%s\n' "$line" >&2
+    done
+    shown=$total
+  fi
+  printf '\r\033[K録音中 %d:%02d %s' $((SECONDS / 60)) $((SECONDS % 60)) "$(meter)" >&2
+  sleep 0.2
+done
