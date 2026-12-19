@@ -1,18 +1,22 @@
 #!/bin/bash
 # ffmpeg・whisper.cpp・jq・curl が必要（Brewfile に記載）
 # 声で話した原稿を、言い回しを変えずに文字にする。
-#   1. Mac のマイクで録音する（Enter で止める）。ffmpeg（avfoundation）で 16kHz mono の WAV にする。
+#   1. Mac のマイクで録音する（Enter で止める。スペースで一時停止し、もう一度押すと再開する）。
+#      ffmpeg（avfoundation）で 16kHz mono の WAV にする。一時停止で分かれた部分の WAV は、止めたあとにつなぐ。
 #      端末では録音中に、経過の時間・声の大きさ・区切り（既定10秒）ごとの文字起こしを出す（voice-draft-live）。
 #      区切りの文字起こしは確認のためだけで、原稿は止めたあとに全体の WAV から作る
 #   2. whisper.cpp（whisper-cli）で、日本語として文字にする
 #   3. Anthropic 互換の API の LLM に、つなぎ言葉と言い直しだけを消してもらう
 #   4. 整えた文章が文字起こしの部分列か（文字を消しただけか）を voice-draft-check で確かめる。
 #      部分列でないとき・LLM につながらないときは、文字起こしをそのまま使う
-#   5. 保存先に YYYY-MM-DD-HHMM.md で保存し、生の文字起こしを .raw.txt で横に残す
+#   5. 保存先に YYYY-MM-DD-HHMM.md で保存し、生の文字起こしを .raw.txt で横に残す。
+#      --continue のときは、前の原稿と .raw.txt の末尾に、空行を挟んで足す
 #
-# 使い方: voice-draft [--keep-wav] [--input <WAV>] [保存先のフォルダ]
+# 使い方: voice-draft [--keep-wav] [--input <WAV>] [--continue [原稿の .md]] [保存先のフォルダ]
 #   --keep-wav     録音の WAV を .md の横に残す（既定は消す）
 #   --input <WAV>  録音せずに、この WAV を文字にする（渡した WAV は消さない）
+#   --continue     新しい原稿を作らずに、この原稿の末尾に続きを足す。.md を省くと、保存先のいちばん新しい原稿に足す。
+#                  部分列の確かめは、足す分だけで行う
 #
 # 環境変数（手元の値は ~/.zprofile.local などに書く）:
 #   VOICE_DRAFT_DIR           保存先のフォルダ（引数がなければこれ。既定はカレントディレクトリ）
@@ -30,9 +34,17 @@ set -u
 keep_wav="${VOICE_DRAFT_KEEP_WAV:-0}"
 input=""
 out_dir="${VOICE_DRAFT_DIR:-}"
+continue_mode=0
+continue_md=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --keep-wav) keep_wav=1 ;;
+    --continue)
+      continue_mode=1
+      case "${2:-}" in
+        *.md) continue_md="$2"; shift ;;
+      esac
+      ;;
     --input) input="${2:-}"; shift ;;
     -h|--help) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) echo "知らないオプション: $1" >&2; exit 2 ;;
@@ -63,14 +75,29 @@ if [ -n "$input" ] && [ ! -f "$input" ]; then
 fi
 mkdir -p "$out_dir" || exit 1
 
-# 同じ分に保存したものがあれば、-2・-3 … を付けて上書きしない
-stamp=$(date +%Y-%m-%d-%H%M)
-base="$out_dir/$stamp"
-n=2
-while [ -e "$base.md" ] || [ -e "$base.raw.txt" ]; do
-  base="$out_dir/$stamp-$n"
-  n=$((n + 1))
-done
+if [ "$continue_mode" = 1 ]; then
+  # 続きを足す原稿を決める。省いたときは、保存先でいちばん新しく書いた .md
+  if [ -z "$continue_md" ]; then
+    continue_md=$(find "$out_dir" -maxdepth 1 -name '*.md' -type f -exec ls -t {} + 2> /dev/null | head -n 1)
+    if [ -z "$continue_md" ]; then
+      echo "続きを足す原稿がありません: $out_dir" >&2
+      exit 1
+    fi
+  elif [ ! -f "$continue_md" ]; then
+    echo "続きを足す原稿がありません: $continue_md" >&2
+    exit 1
+  fi
+  base="${continue_md%.md}"
+else
+  # 同じ分に保存したものがあれば、-2・-3 … を付けて上書きしない
+  stamp=$(date +%Y-%m-%d-%H%M)
+  base="$out_dir/$stamp"
+  n=2
+  while [ -e "$base.md" ] || [ -e "$base.raw.txt" ]; do
+    base="$out_dir/$stamp-$n"
+    n=$((n + 1))
+  done
+fi
 
 work=$(mktemp -d)
 rec_pid=""
@@ -79,44 +106,92 @@ live_pid=""
 trap 'kill $rec_pid $live_pid 2> /dev/null; rm -rf "$work"' EXIT
 
 # -- 1. 録音 -------------------------------------------------------------------
+# 部分（一時停止で分かれた録音）を1つ録り始める。番号は 0 から
+start_part() {
+  local p
+  p=$(printf '%03d' "$part")
+  if [ "$live" = 1 ]; then
+    # マイクを開くのはこの ffmpeg の1つだけ。部分の WAV・区切りの WAV・0.1秒ごとの声の大きさを、
+    # 同じ音から書く。ametadata の direct=1 は、声の大きさを溜めずにすぐファイルに書くため。
+    # 区切りの番号は部分ごとに 10000 ずつずらし、前の部分の区切りと名前がぶつからないようにする
+    ffmpeg -nostdin -loglevel error -f avfoundation -i ":${VOICE_DRAFT_MIC:-0}" \
+      -filter_complex "[0:a]aresample=16000,aformat=channel_layouts=mono,asplit=3[full][seg][lv];[lv]asetnsamples=n=1600:p=0,astats=metadata=1:reset=1:measure_overall=RMS_level:measure_perchannel=none,ametadata=mode=print:key=lavfi.astats.Overall.RMS_level:file=$seg_dir/levels.$p.txt:direct=1,anullsink" \
+      -map "[full]" -y "$parts_dir/part_$p.wav" \
+      -map "[seg]" -f segment -segment_time "${VOICE_DRAFT_SEGMENT_SEC:-10}" -segment_start_number $((part * 10000)) \
+      -segment_list "$seg_dir/segments.$p.list" -segment_list_type flat -y "$seg_dir/seg_%04d.wav" &
+  else
+    ffmpeg -nostdin -loglevel error -f avfoundation -i ":${VOICE_DRAFT_MIC:-0}" -ac 1 -ar 16000 -y "$parts_dir/part_$p.wav" &
+  fi
+  rec_pid=$!
+  part=$((part + 1))
+}
+
+# 録っている部分を止める。バックグラウンドのジョブは SIGINT を無視するので、SIGTERM で止める
+# （ffmpeg は WAV を書き終えてから終わる）
+stop_part() {
+  kill -TERM "$rec_pid" 2> /dev/null
+  wait "$rec_pid" 2> /dev/null
+  rec_pid=""
+}
+
 if [ -n "$input" ]; then
   wav="$input"
 else
+  # --continue で原稿の横に WAV を残すときは、前の WAV を上書きしない
   wav="$base.wav"
+  n=2
+  while [ "$continue_mode" = 1 ] && [ -e "$wav" ]; do
+    wav="$base.$n.wav"
+    n=$((n + 1))
+  done
   live="${VOICE_DRAFT_LIVE:-}"
   if [ "$live" != 0 ] && [ "$live" != 1 ]; then
     if [ -t 2 ]; then live=1; else live=0; fi
   fi
-  if [ "$live" = 1 ]; then
-    # マイクを開くのはこの ffmpeg の1つだけ。全体の WAV・区切りの WAV・0.1秒ごとの声の大きさを、
-    # 同じ音から書く。ametadata の direct=1 は、声の大きさを溜めずにすぐファイルに書くため
-    seg_dir="$work/live"
-    mkdir "$seg_dir"
-    ffmpeg -nostdin -loglevel error -f avfoundation -i ":${VOICE_DRAFT_MIC:-0}" \
-      -filter_complex "[0:a]aresample=16000,aformat=channel_layouts=mono,asplit=3[full][seg][lv];[lv]asetnsamples=n=1600:p=0,astats=metadata=1:reset=1:measure_overall=RMS_level:measure_perchannel=none,ametadata=mode=print:key=lavfi.astats.Overall.RMS_level:file=$seg_dir/levels.txt:direct=1,anullsink" \
-      -map "[full]" -y "$wav" \
-      -map "[seg]" -f segment -segment_time "${VOICE_DRAFT_SEGMENT_SEC:-10}" \
-      -segment_list "$seg_dir/segments.list" -segment_list_type flat -y "$seg_dir/seg_%04d.wav" &
-    rec_pid=$!
-  else
-    ffmpeg -nostdin -loglevel error -f avfoundation -i ":${VOICE_DRAFT_MIC:-0}" -ac 1 -ar 16000 -y "$wav" &
-    rec_pid=$!
-  fi
-  echo "録音しています。Enter で止めます。" >&2
+  parts_dir="$work/parts"
+  seg_dir="$work/live"
+  mkdir "$parts_dir" "$seg_dir"
+  part=0
+  start_part
+  echo "録音しています。Enter で止めます。スペースで一時停止し、もう一度押すと再開します。" >&2
   if [ "$live" = 1 ]; then
     "$(dirname "$0")/voice-draft-live" "$seg_dir" "$model" < /dev/null &
     live_pid=$!
   fi
-  read -r _
-  # バックグラウンドのジョブは SIGINT を無視するので、SIGTERM で止める（ffmpeg は WAV を書き終えてから終わる）
-  kill -TERM "$rec_pid" 2> /dev/null
-  wait "$rec_pid" 2> /dev/null
-  rec_pid=""
+  # キーは1文字ずつ読む（Enter を待たない）。Enter か入力の終わりで止める
+  while IFS= read -r -s -n 1 key; do
+    [ -z "$key" ] && break
+    [ "$key" = " " ] || continue
+    if [ -n "$rec_pid" ]; then
+      stop_part
+      : > "$seg_dir/paused"
+      [ "$live" = 1 ] || echo "一時停止しています。スペースで再開します。" >&2
+    else
+      rm -f "$seg_dir/paused"
+      start_part
+      [ "$live" = 1 ] || echo "再開しました。" >&2
+    fi
+  done
+  [ -n "$rec_pid" ] && stop_part
   # 録音中の表示を止める。文字にしていない区切りは待たずに捨てる
   if [ -n "$live_pid" ]; then
     kill -TERM "$live_pid" 2> /dev/null
     wait "$live_pid" 2> /dev/null
     live_pid=""
+  fi
+  # 部分の WAV をつないで、全体の WAV にする。中身のない部分は除く
+  : > "$parts_dir/list.txt"
+  count=0
+  for f in "$parts_dir"/part_*.wav; do
+    [ -s "$f" ] || continue
+    printf "file '%s'\n" "$f" >> "$parts_dir/list.txt"
+    last_part="$f"
+    count=$((count + 1))
+  done
+  if [ "$count" = 1 ]; then
+    mv "$last_part" "$wav"
+  elif [ "$count" -gt 1 ]; then
+    ffmpeg -nostdin -loglevel error -f concat -safe 0 -i "$parts_dir/list.txt" -c copy -y "$wav"
   fi
   if [ ! -s "$wav" ]; then
     echo "録音できませんでした。マイクの権限（システム設定 → プライバシーとセキュリティ → マイク）を確かめてください" >&2
@@ -133,7 +208,7 @@ if ! whisper-cli -m "$model" -l ja -nt -np -otxt -of "$work/raw" -f "$wav" > /de
   exit 1
 fi
 # whisper は区切りごとに行を分け、行の頭に空白を入れるので、行の前後の空白を除いて残す
-sed 's/^[[:space:]]*//; s/[[:space:]]*$//' "$work/raw.txt" | sed '/^$/d' > "$base.raw.txt"
+sed 's/^[[:space:]]*//; s/[[:space:]]*$//' "$work/raw.txt" | sed '/^$/d' > "$work/raw_clean.txt"
 
 # -- 3. つなぎ言葉と言い直しを消す ---------------------------------------------
 system_prompt='あなたは音声の文字起こしから、つなぎ言葉と言い直しだけを消す係です。
@@ -151,7 +226,7 @@ else
   if [ -n "${VOICE_DRAFT_LLM_KEY_ITEM:-}" ]; then
     key=$(security find-generic-password -s "$VOICE_DRAFT_LLM_KEY_ITEM" -w 2> /dev/null)
   fi
-  jq -n --arg model "${VOICE_DRAFT_LLM_MODEL:-}" --arg system "$system_prompt" --rawfile text "$base.raw.txt" \
+  jq -n --arg model "${VOICE_DRAFT_LLM_MODEL:-}" --arg system "$system_prompt" --rawfile text "$work/raw_clean.txt" \
     '{model: $model, max_tokens: 8192, system: $system, messages: [{role: "user", content: $text}]}' > "$work/request.json"
   if curl -sf -m 600 "${llm_url%/}/v1/messages" \
     -H "content-type: application/json" \
@@ -165,7 +240,7 @@ else
   else
     printf '%s\n' "$clean" > "$work/clean.txt"
     # -- 4. 確かめ -----------------------------------------------------------
-    if ! "$(dirname "$0")/voice-draft-check" "$base.raw.txt" "$work/clean.txt"; then
+    if ! "$(dirname "$0")/voice-draft-check" "$work/raw_clean.txt" "$work/clean.txt"; then
       echo "LLM の文章が文字起こしの部分列ではない（言い回しが変わった）ので、捨てて文字起こしをそのまま使います" >&2
       clean=""
     fi
@@ -174,11 +249,23 @@ fi
 
 # -- 5. 保存 -------------------------------------------------------------------
 if [ -n "$clean" ]; then
-  cp "$work/clean.txt" "$base.md"
+  text="$work/clean.txt"
 else
-  cp "$base.raw.txt" "$base.md"
+  text="$work/raw_clean.txt"
+fi
+if [ "$continue_mode" = 1 ]; then
+  # 前の原稿と生の文字起こしの末尾に、空行を挟んで足す
+  { printf '\n'; cat "$text"; } >> "$base.md"
+  { printf '\n'; cat "$work/raw_clean.txt"; } >> "$base.raw.txt"
+else
+  cp "$text" "$base.md"
+  cp "$work/raw_clean.txt" "$base.raw.txt"
 fi
 if [ -z "$input" ] && [ "$keep_wav" != 1 ]; then
   rm -f "$wav"
 fi
-echo "保存しました: $base.md"
+if [ "$continue_mode" = 1 ]; then
+  echo "足しました: $base.md"
+else
+  echo "保存しました: $base.md"
+fi

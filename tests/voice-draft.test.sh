@@ -74,33 +74,60 @@ EOF
 #!/bin/bash
 echo "test-key"
 EOF
-  # ffmpeg は出力の WAV（.wav で終わり % を含まない引数）を書き、止められるまで待つ。
-  # 受け取った引数を ffmpeg.args に残す。-segment_list があれば、そのフォルダに
-  # 声の大きさ（levels.txt）と区切りの WAV を書き、閉じた区切りを一覧に足す
+  # ffmpeg は出力の WAV（.wav で終わり % を含まない引数）に「rec:<名前>」を書き、止められるまで待つ。
+  # 受け取った引数を ffmpeg.args と、呼ばれた順の ffmpeg.<n>.args に残す。
+  # -f concat なら、一覧の WAV の中身をつないで出力に書いてすぐ終わる。
+  # -segment_list があれば、ametadata の file= に声の大きさ（FAKE_LEVELS）を書き、
+  # 区切りの WAV を2つ（-segment_start_number から）書いて、閉じた区切りを一覧に足す。
+  # FAKE_LEVEL_TICK=1 なら、録っている間 0.1秒ごとに声の大きさを1つ足す
   cat > "$tmp/fakebin/ffmpeg" <<'EOF'
 #!/bin/bash
 trap 'exit 0' TERM
+n=$(find "$FAKE_DIR" -maxdepth 1 -name 'ffmpeg.*.args' | wc -l | tr -d ' ')
 printf '%s\n' "$@" > "$FAKE_DIR/ffmpeg.args"
+printf '%s\n' "$@" > "$FAKE_DIR/ffmpeg.$n.args"
+if printf '%s\n' "$@" | grep -qx concat; then
+  in=""
+  prev=""
+  for a in "$@"; do
+    [ "$prev" = "-i" ] && in="$a"
+    prev="$a"
+  done
+  out="${*: -1}"
+  sed -n "s/^file '\(.*\)'$/\1/p" "$in" | while IFS= read -r f; do cat "$f"; done > "$out"
+  exit 0
+fi
 list=""
+levels=""
+pattern=""
+start=0
 prev=""
 for a in "$@"; do
   case "$a" in
-    *%*) ;;
-    *.wav) echo "wav" > "$a" ;;
+    *file=*) levels=$(printf '%s' "$a" | sed -n 's/.*file=\([^:]*\):.*/\1/p') ;;
+    *%*) pattern="$a" ;;
+    *.wav) echo "rec:$(basename "$a")" > "$a" ;;
   esac
   [ "$prev" = "-segment_list" ] && list="$a"
+  [ "$prev" = "-segment_start_number" ] && start="$a"
   prev="$a"
 done
 if [ -n "$list" ]; then
-  dir=$(dirname "$list")
-  printf 'frame:0 pts:0 pts_time:0\nlavfi.astats.Overall.RMS_level=-inf\nframe:1 pts:1600 pts_time:0.1\nlavfi.astats.Overall.RMS_level=-5.0\n' > "$dir/levels.txt"
-  echo "wav" > "$dir/seg_0000.wav"
-  echo "seg_0000.wav" >> "$list"
-  sleep 0.3
-  echo "wav" > "$dir/seg_0001.wav"
-  echo "seg_0001.wav" >> "$list"
+  printf '%b' "${FAKE_LEVELS:-lavfi.astats.Overall.RMS_level=-inf\nlavfi.astats.Overall.RMS_level=-5.0\n}" > "$levels"
+  for k in 0 1; do
+    # shellcheck disable=SC2059
+    f=$(printf "$pattern" $((start + k)))
+    echo "wav" > "$f"
+    basename "$f" >> "$list"
+    sleep 0.3
+  done
 fi
-while :; do sleep 0.1; done
+while :; do
+  sleep 0.1
+  if [ "${FAKE_LEVEL_TICK:-0}" = 1 ] && [ -n "$levels" ]; then
+    echo "lavfi.astats.Overall.RMS_level=-40.0" >> "$levels"
+  fi
+done
 EOF
   chmod +x "$tmp/fakebin/"*
   wav="$tmp/in.wav"
@@ -218,6 +245,75 @@ setup
 out=$(TEST_LIVE=1 run --input "$wav" "$tmp/out")
 assert_eq "--input のときは経過の行を出さない" no "$(grep -q '録音中 ' <<< "$out" && echo yes || echo no)"
 assert_eq "--input のときは ffmpeg を呼ばない" no "$([ -f "$tmp/ffmpeg.args" ] && echo yes || echo no)"
+
+# メーター: 無音の多い録音の中で、無音は ▁、それより大きい話し声は高く出す。
+# 本人のマイクのように無音が -33dB ほどあっても、無音を基準にして話し声との差を出す
+setup
+levels=""
+for _ in $(seq 25); do levels="${levels}lavfi.astats.Overall.RMS_level=-33.0\n"; done
+for _ in $(seq 5); do levels="${levels}lavfi.astats.Overall.RMS_level=-15.0\n"; done
+out=$({ sleep 1; printf '\n'; } | TEST_LIVE=1 FAKE_LEVELS="$levels" run "$tmp/out")
+assert_eq "メーターは無音を ▁、話し声を高い棒で出す" yes \
+  "$(grep -q '録音中 0:0[0-9] ▁▁▁▁▁[▆▇█][▆▇█][▆▇█][▆▇█][▆▇█]' <<< "$out" && echo yes || echo no)"
+
+# 一時停止: スペースで止め、もう一度押すと再開する。部分の WAV をつないで1つの原稿にする
+setup
+{ sleep 1; printf ' '; sleep 1; printf ' '; sleep 1; printf '\n'; } | run --keep-wav "$tmp/out" > /dev/null
+md=$(only_md)
+assert_eq "一時停止を挟むと、録音を2回に分けて録る" 2 \
+  "$(grep -L -x concat "$tmp"/ffmpeg.*.args | wc -l | tr -d ' ')"
+assert_eq "部分の WAV をつないで全体の WAV にする" 2 \
+  "$(grep -c '^rec:' "${md%.md}.wav" 2> /dev/null; true)"
+assert_eq "つないだ部分の WAV はそれぞれ別のもの" 2 \
+  "$(sort -u "${md%.md}.wav" 2> /dev/null | wc -l | tr -d ' ')"
+assert_eq "一時停止を挟んでも原稿は1つ" 1 "$(find "$tmp/out" -name '*.md' | wc -l | tr -d ' ')"
+assert_eq "一時停止を挟んだ録音から原稿を作る" '今日はブログの原稿を書きます。' "$(cat "$md" 2>/dev/null)"
+
+# 一時停止の間は「一時停止中」と出し、経過には録っている時間だけを数える。
+# 区切りの文字起こしは、再開のあとも続けて出す
+setup
+out=$({ sleep 1; printf ' '; sleep 2.5; printf ' '; sleep 1; printf '\n'; } | TEST_LIVE=1 FAKE_LEVEL_TICK=1 run "$tmp/out")
+assert_eq "一時停止の間は「一時停止中」と出す" yes "$(grep -q '一時停止中' <<< "$out" && echo yes || echo no)"
+last=$(tr '\r' '\n' <<< "$out" | sed -n 's/.*録音中 \([0-9]*:[0-9][0-9]\).*/\1/p' | tail -n 1)
+assert_eq "止めている間の時間は経過に入らない（最後の経過 ${last}）" yes \
+  "$(grep -qE '^0:0[0-2]$' <<< "$last" && echo yes || echo no)"
+assert_eq "再開のあとの区切りも文字にして出す" yes \
+  "$(grep -c '区切り:seg_' <<< "$out" | awk '{ print ($1 >= 4) ? "yes" : "no" }')"
+
+# --continue: 指定した原稿の末尾に、空行を挟んで足す。生の文字起こしも .raw.txt に足す
+setup
+printf '前の原稿です。\n' > "$tmp/out/a.md"
+printf '前の文字起こしです\n' > "$tmp/out/a.raw.txt"
+out=$(run --continue "$tmp/out/a.md" --input "$wav")
+assert_eq "--continue で指定した原稿の末尾に足す" "$(printf '前の原稿です。\n\n今日はブログの原稿を書きます。')" \
+  "$(cat "$tmp/out/a.md")"
+assert_eq "--continue で .raw.txt の末尾にも足す" "$(printf '前の文字起こしです\n\n%s' "$raw")" \
+  "$(cat "$tmp/out/a.raw.txt")"
+assert_eq "--continue では新しい原稿を作らない" 1 "$(find "$tmp/out" -name '*.md' | wc -l | tr -d ' ')"
+assert_eq "--continue で足した原稿を表示する" yes "$(grep -qF "$tmp/out/a.md" <<< "$out" && echo yes || echo no)"
+
+# --continue でファイルを省くと、保存先のいちばん新しい原稿に足す
+setup
+printf '古い原稿です。\n' > "$tmp/out/old.md"
+printf '新しい原稿です。\n' > "$tmp/out/new.md"
+touch -t 202601010000 "$tmp/out/old.md"
+touch -t 202601020000 "$tmp/out/new.md"
+run --continue --input "$wav" "$tmp/out" > /dev/null
+assert_eq "ファイルを省くと、いちばん新しい原稿に足す" "$(printf '新しい原稿です。\n\n今日はブログの原稿を書きます。')" \
+  "$(cat "$tmp/out/new.md")"
+assert_eq "ほかの原稿には足さない" '古い原稿です。' "$(cat "$tmp/out/old.md")"
+assert_eq "ファイルを省いたときも .raw.txt に足す" "$(printf '\n%s' "$raw")" "$(cat "$tmp/out/new.raw.txt" 2>/dev/null)"
+
+# --continue で足す原稿がなければ、録音も保存もせずに止める
+setup
+out=$(run --continue --input "$wav" "$tmp/out")
+status=$?
+assert_eq "--continue で原稿がなければ失敗で終わる" 1 "$status"
+assert_eq "--continue で原稿がないことを表示する" yes "$(grep -q '原稿がありません' <<< "$out" && echo yes || echo no)"
+assert_eq "--continue で原稿がなければ何も保存しない" 0 "$(find "$tmp/out" -type f | wc -l | tr -d ' ')"
+setup
+out=$(run --continue "$tmp/out/none.md" --input "$wav")
+assert_eq "--continue で指定した原稿がなければ失敗で終わる" 1 "$?"
 
 # モデルがなければ、取得の手順を表示して止める
 setup
