@@ -1,10 +1,12 @@
 #!/bin/bash
-# 使い方: voice-draft-live <区切りのフォルダ> <whisper のモデル>
+# 使い方: voice-draft-live <区切りのフォルダ> <whisper のモデル> [VAD のモデル]
 # bin/voice-draft が録音中に裏で動かし、止めるときに SIGTERM を送る。標準エラー出力（端末）に次を出す。
 #   - 経過の時間と声の大きさのメーター（例「録音中 0:42 ▁▃▆▃▁」）。同じ行を書き換える。
 #     一時停止の間は「一時停止中 0:42」と出す。経過は、録った声の大きさの数（0.1秒ごとに1つ）から数えるので、
 #     止めている間の時間は入らない
-#   - 区切りの WAV が閉じるごとに whisper-cli で文字にしたもの。経過の行の上に順に足す
+#   - 区切りの WAV が閉じるごとに whisper-cli で文字にしたもの。経過の行の上に順に足す。
+#     VAD のモデルを渡されたら、声のない所を飛ばす（--vad）。無音や雑音から Whisper が作る
+#     決まり文句（「ご視聴ありがとうございました」など）だけの結果は、voice-draft-filter で捨てて出さない
 # 区切りのフォルダには、録音の ffmpeg が部分（一時停止で分かれた録音。番号は 000 から）ごとに次を書く。
 #   segments.<部分>.list  閉じた区切りの WAV の名前（1行に1つ。ffmpeg の -segment_list）
 #   levels.<部分>.txt     0.1秒ごとの声の大きさ（astats の RMS_level を ametadata で書いたもの）
@@ -12,12 +14,15 @@
 # 区切りの文字起こしは確認のための表示だけに使う。原稿は、止めたあとに全体の WAV から作る。
 # 文字起こしが録音に追いつかなくても録音は止めず、遅れた分は順に出す。止めたら残りは捨てる
 
-if [ $# -ne 2 ]; then
-  echo "使い方: voice-draft-live <区切りのフォルダ> <whisper のモデル>" >&2
+if [ $# -lt 2 ] || [ $# -gt 3 ]; then
+  echo "使い方: voice-draft-live <区切りのフォルダ> <whisper のモデル> [VAD のモデル]" >&2
   exit 2
 fi
 dir="$1"
 model="$2"
+vad_args=()
+[ -n "${3:-}" ] && vad_args=(--vad -vm "$3")
+filter="$(dirname "$0")/voice-draft-filter"
 texts="$dir/texts.txt"
 : > "$texts"
 
@@ -33,11 +38,11 @@ transcribe() {
     fi
     base="$dir/${name%.wav}"
     # wait は trap で抜けられるので、whisper-cli を裏で動かして待つ（止めるときにすぐ終わらせる）
-    whisper-cli -m "$model" -l ja -nt -np -otxt -of "$base" -f "$dir/$name" > /dev/null 2>&1 &
+    whisper-cli -m "$model" -l ja -nt -np "${vad_args[@]+"${vad_args[@]}"}" -otxt -of "$base" -f "$dir/$name" > /dev/null 2>&1 &
     wp=$!
     wait "$wp"
-    # whisper は行の頭に空白を入れ、区切りの中でも行を分けるので、つないで1行にする
-    text=$(sed 's/^[[:space:]]*//; s/[[:space:]]*$//' "$base.txt" 2> /dev/null | tr -d '\n')
+    # whisper は行の頭に空白を入れ、区切りの中でも行を分けるので、決まり文句だけの行を捨ててから、つないで1行にする
+    text=$(sed 's/^[[:space:]]*//; s/[[:space:]]*$//' "$base.txt" 2> /dev/null | "$filter" --live | tr -d '\n')
     [ -n "$text" ] && printf '%s\n' "$text" >> "$texts"
     rm -f "$dir/$name" "$base.txt"
     done=$((done + 1))

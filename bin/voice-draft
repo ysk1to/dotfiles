@@ -5,7 +5,8 @@
 #      ffmpeg（avfoundation）で 16kHz mono の WAV にする。一時停止で分かれた部分の WAV は、止めたあとにつなぐ。
 #      端末では録音中に、経過の時間・声の大きさ・区切り（既定10秒）ごとの文字起こしを出す（voice-draft-live）。
 #      区切りの文字起こしは確認のためだけで、原稿は止めたあとに全体の WAV から作る
-#   2. whisper.cpp（whisper-cli）で、日本語として文字にする
+#   2. whisper.cpp（whisper-cli）で、日本語として文字にする。VAD のモデルがあれば、声のない所を飛ばす（--vad）。
+#      無音や雑音から Whisper が作る決まり文句（「ご視聴ありがとうございました」など）だけの行は、voice-draft-filter で捨てる
 #   3. Anthropic 互換の API の LLM に、つなぎ言葉と言い直しだけを消してもらう
 #   4. 整えた文章が文字起こしの部分列か（文字を消しただけか）を voice-draft-check で確かめる。
 #      部分列でないとき・LLM につながらないときは、文字起こしをそのまま使う
@@ -21,6 +22,8 @@
 # 環境変数（手元の値は ~/.zprofile.local などに書く）:
 #   VOICE_DRAFT_DIR           保存先のフォルダ（引数がなければこれ。既定はカレントディレクトリ）
 #   VOICE_DRAFT_MODEL         whisper のモデルのファイル（既定 ~/.local/share/whisper-cpp/ggml-large-v3-turbo.bin）
+#   VOICE_DRAFT_VAD_MODEL     VAD（Silero）のモデルのファイル（既定 ~/.local/share/whisper-cpp/ggml-silero-v5.1.2.bin）。
+#                             なければ VAD を使わずに文字にする
 #   VOICE_DRAFT_MIC           avfoundation の音声の入力の番号（既定 0。ffmpeg -f avfoundation -list_devices true -i "" で一覧）
 #   VOICE_DRAFT_LLM_URL       LLM の API の URL（例 http://localhost:8080。/v1/messages を足して呼ぶ）。なければ整えない
 #   VOICE_DRAFT_LLM_MODEL     LLM のモデル名
@@ -54,6 +57,11 @@ while [ $# -gt 0 ]; do
 done
 out_dir="${out_dir:-.}"
 model="${VOICE_DRAFT_MODEL:-$HOME/.local/share/whisper-cpp/ggml-large-v3-turbo.bin}"
+vad_model="${VOICE_DRAFT_VAD_MODEL:-$HOME/.local/share/whisper-cpp/ggml-silero-v5.1.2.bin}"
+# VAD のモデルがあれば、声のない所を whisper に渡さない（無音から決まり文句を作るのを防ぐ）
+[ -f "$vad_model" ] || vad_model=""
+vad_args=()
+[ -n "$vad_model" ] && vad_args=(--vad -vm "$vad_model")
 
 # -- 前の確かめ ----------------------------------------------------------------
 if ! command -v whisper-cli > /dev/null; then
@@ -155,7 +163,7 @@ else
   start_part
   echo "録音しています。Enter で止めます。スペースで一時停止し、もう一度押すと再開します。" >&2
   if [ "$live" = 1 ]; then
-    "$(dirname "$0")/voice-draft-live" "$seg_dir" "$model" < /dev/null &
+    "$(dirname "$0")/voice-draft-live" "$seg_dir" "$model" ${vad_model:+"$vad_model"} < /dev/null &
     live_pid=$!
   fi
   # キーは1文字ずつ読む（Enter を待たない）。Enter か入力の終わりで止める
@@ -202,13 +210,20 @@ fi
 
 # -- 2. 文字起こし -------------------------------------------------------------
 echo "文字にしています…" >&2
-if ! whisper-cli -m "$model" -l ja -nt -np -otxt -of "$work/raw" -f "$wav" > /dev/null 2>&1 || [ ! -s "$work/raw.txt" ]; then
+if ! whisper-cli -m "$model" -l ja -nt -np "${vad_args[@]+"${vad_args[@]}"}" -otxt -of "$work/raw" -f "$wav" > /dev/null 2>&1 || [ ! -f "$work/raw.txt" ]; then
   echo "文字にできませんでした（whisper-cli が失敗しました）" >&2
   [ -z "$input" ] && [ "$keep_wav" != 1 ] && rm -f "$wav"
   exit 1
 fi
-# whisper は区切りごとに行を分け、行の頭に空白を入れるので、行の前後の空白を除いて残す
-sed 's/^[[:space:]]*//; s/[[:space:]]*$//' "$work/raw.txt" | sed '/^$/d' > "$work/raw_clean.txt"
+# whisper は区切りごとに行を分け、行の頭に空白を入れるので、行の前後の空白を除いて残す。
+# 決まり文句だけの行は捨てる
+sed 's/^[[:space:]]*//; s/[[:space:]]*$//' "$work/raw.txt" | sed '/^$/d' | "$(dirname "$0")/voice-draft-filter" > "$work/raw_clean.txt"
+# 何も残らないとき（VAD が声を見つけなかった・決まり文句しかなかった）は、空の原稿を作らずに止める
+if [ ! -s "$work/raw_clean.txt" ]; then
+  echo "声が入っていませんでした（無音か雑音だけでした）。マイクの入力を確かめてください" >&2
+  [ -z "$input" ] && [ "$keep_wav" != 1 ] && rm -f "$wav"
+  exit 1
+fi
 
 # -- 3. つなぎ言葉と言い直しを消す ---------------------------------------------
 system_prompt='あなたは音声の文字起こしから、つなぎ言葉と言い直しだけを消す係です。
