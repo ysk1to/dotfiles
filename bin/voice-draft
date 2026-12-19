@@ -1,0 +1,149 @@
+#!/bin/bash
+# ffmpeg・whisper-cpp・jq・curl が必要（Brewfile に記載）
+# 声で話した原稿を、言い回しを変えずに文字にする。
+#   1. Mac のマイクで録音する（Enter で止める）。ffmpeg（avfoundation）で 16kHz mono の WAV にする
+#   2. whisper.cpp（whisper-cli）で、日本語として文字にする
+#   3. Anthropic 互換の API の LLM に、つなぎ言葉と言い直しだけを消してもらう
+#   4. 整えた文章が文字起こしの部分列か（文字を消しただけか）を voice-draft-check で確かめる。
+#      部分列でないとき・LLM につながらないときは、文字起こしをそのまま使う
+#   5. 保存先に YYYY-MM-DD-HHMM.md で保存し、生の文字起こしを .raw.txt で横に残す
+#
+# 使い方: voice-draft [--keep-wav] [--input <WAV>] [保存先のフォルダ]
+#   --keep-wav     録音の WAV を .md の横に残す（既定は消す）
+#   --input <WAV>  録音せずに、この WAV を文字にする（渡した WAV は消さない）
+#
+# 環境変数（手元の値は ~/.zprofile.local などに書く）:
+#   VOICE_DRAFT_DIR           保存先のフォルダ（引数がなければこれ。既定はカレントディレクトリ）
+#   VOICE_DRAFT_MODEL         whisper のモデルのファイル（既定 ~/.local/share/whisper-cpp/ggml-large-v3-turbo.bin）
+#   VOICE_DRAFT_MIC           avfoundation の音声の入力の番号（既定 0。ffmpeg -f avfoundation -list_devices true -i "" で一覧）
+#   VOICE_DRAFT_LLM_URL       LLM の API の URL（例 http://localhost:8080。/v1/messages を足して呼ぶ）。なければ整えない
+#   VOICE_DRAFT_LLM_MODEL     LLM のモデル名
+#   VOICE_DRAFT_LLM_KEY_ITEM  API の鍵を置いた Keychain の項目名（security add-generic-password -s <項目名> -a "$USER" -w '<鍵>'）
+#   VOICE_DRAFT_KEEP_WAV      1 なら --keep-wav と同じ
+
+set -u
+
+keep_wav="${VOICE_DRAFT_KEEP_WAV:-0}"
+input=""
+out_dir="${VOICE_DRAFT_DIR:-}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --keep-wav) keep_wav=1 ;;
+    --input) input="${2:-}"; shift ;;
+    -h|--help) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*) echo "知らないオプション: $1" >&2; exit 2 ;;
+    *) out_dir="$1" ;;
+  esac
+  shift
+done
+out_dir="${out_dir:-.}"
+model="${VOICE_DRAFT_MODEL:-$HOME/.local/share/whisper-cpp/ggml-large-v3-turbo.bin}"
+
+# -- 前の確かめ ----------------------------------------------------------------
+if ! command -v whisper-cli > /dev/null; then
+  echo "whisper-cli がありません。brew install whisper-cpp で入れてください" >&2
+  exit 1
+fi
+if [ ! -f "$model" ]; then
+  cat >&2 <<EOF
+whisper のモデルがありません: $model
+次のコマンドで取得してください（約1.6GB）。別の場所に置くときは VOICE_DRAFT_MODEL で指定します。
+  mkdir -p "$(dirname "$model")"
+  curl -L -o "$model" https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin
+EOF
+  exit 1
+fi
+if [ -n "$input" ] && [ ! -f "$input" ]; then
+  echo "WAV がありません: $input" >&2
+  exit 1
+fi
+mkdir -p "$out_dir" || exit 1
+
+# 同じ分に保存したものがあれば、-2・-3 … を付けて上書きしない
+stamp=$(date +%Y-%m-%d-%H%M)
+base="$out_dir/$stamp"
+n=2
+while [ -e "$base.md" ] || [ -e "$base.raw.txt" ]; do
+  base="$out_dir/$stamp-$n"
+  n=$((n + 1))
+done
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# -- 1. 録音 -------------------------------------------------------------------
+if [ -n "$input" ]; then
+  wav="$input"
+else
+  wav="$base.wav"
+  ffmpeg -nostdin -loglevel error -f avfoundation -i ":${VOICE_DRAFT_MIC:-0}" -ac 1 -ar 16000 -y "$wav" &
+  rec_pid=$!
+  echo "録音しています。Enter で止めます。" >&2
+  read -r _
+  # バックグラウンドのジョブは SIGINT を無視するので、SIGTERM で止める（ffmpeg は WAV を書き終えてから終わる）
+  kill -TERM "$rec_pid" 2> /dev/null
+  wait "$rec_pid" 2> /dev/null
+  if [ ! -s "$wav" ]; then
+    echo "録音できませんでした。マイクの権限（システム設定 → プライバシーとセキュリティ → マイク）を確かめてください" >&2
+    rm -f "$wav"
+    exit 1
+  fi
+fi
+
+# -- 2. 文字起こし -------------------------------------------------------------
+echo "文字にしています…" >&2
+if ! whisper-cli -m "$model" -l ja -nt -np -otxt -of "$work/raw" -f "$wav" > /dev/null 2>&1 || [ ! -s "$work/raw.txt" ]; then
+  echo "文字にできませんでした（whisper-cli が失敗しました）" >&2
+  [ -z "$input" ] && [ "$keep_wav" != 1 ] && rm -f "$wav"
+  exit 1
+fi
+# whisper は区切りごとに行を分け、行の頭に空白を入れるので、行の前後の空白を除いて残す
+sed 's/^[[:space:]]*//; s/[[:space:]]*$//' "$work/raw.txt" | sed '/^$/d' > "$base.raw.txt"
+
+# -- 3. つなぎ言葉と言い直しを消す ---------------------------------------------
+system_prompt='あなたは音声の文字起こしから、つなぎ言葉と言い直しだけを消す係です。
+- 消すのは、つなぎ言葉（「えー」「あの」「えっと」「まあ」「なんか」など、意味のないもの）と、言い直しで捨てられた方の言葉だけです。
+- 言い換え、要約、並べ替え、語尾や助詞の変更、言葉の追加はしません。残す文字は、元の文字のまま、元の順に並べます。
+- 句読点と改行は、読みやすくなるよう足したり消したりしてかまいません。
+- 出力は整えた文章だけにします。説明や前置きは書きません。'
+
+clean=""
+llm_url="${VOICE_DRAFT_LLM_URL:-}"
+if [ -z "$llm_url" ]; then
+  echo "VOICE_DRAFT_LLM_URL がないので、LLM で整えずに文字起こしをそのまま使います" >&2
+else
+  key=""
+  if [ -n "${VOICE_DRAFT_LLM_KEY_ITEM:-}" ]; then
+    key=$(security find-generic-password -s "$VOICE_DRAFT_LLM_KEY_ITEM" -w 2> /dev/null)
+  fi
+  jq -n --arg model "${VOICE_DRAFT_LLM_MODEL:-}" --arg system "$system_prompt" --rawfile text "$base.raw.txt" \
+    '{model: $model, max_tokens: 8192, system: $system, messages: [{role: "user", content: $text}]}' > "$work/request.json"
+  if curl -sf -m 600 "${llm_url%/}/v1/messages" \
+    -H "content-type: application/json" \
+    -H "anthropic-version: 2023-06-01" \
+    -H "x-api-key: $key" \
+    --data-binary "@$work/request.json" > "$work/response.json" 2> /dev/null; then
+    clean=$(jq -r '[.content[]? | select(.type == "text") | .text] | join("")' "$work/response.json" 2> /dev/null)
+  fi
+  if [ -z "$clean" ]; then
+    echo "LLM につながらない（または答えがない）ので、文字起こしをそのまま使います" >&2
+  else
+    printf '%s\n' "$clean" > "$work/clean.txt"
+    # -- 4. 確かめ -----------------------------------------------------------
+    if ! "$(dirname "$0")/voice-draft-check" "$base.raw.txt" "$work/clean.txt"; then
+      echo "LLM の文章が文字起こしの部分列ではない（言い回しが変わった）ので、捨てて文字起こしをそのまま使います" >&2
+      clean=""
+    fi
+  fi
+fi
+
+# -- 5. 保存 -------------------------------------------------------------------
+if [ -n "$clean" ]; then
+  cp "$work/clean.txt" "$base.md"
+else
+  cp "$base.raw.txt" "$base.md"
+fi
+if [ -z "$input" ] && [ "$keep_wav" != 1 ]; then
+  rm -f "$wav"
+fi
+echo "保存しました: $base.md"
