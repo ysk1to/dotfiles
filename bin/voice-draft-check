@@ -1,0 +1,31 @@
+#!/bin/bash
+# 使い方: voice-draft-check <文字起こしのファイル> <整えた文章のファイル>
+# 整えた文章が、文字起こしの部分列（文字の順を保って一部を消しただけ）なら 0、そうでなければ 1 で終わる。
+# 句読点・記号・空白・改行は比べる前に両方から除くので、その足し引きは許す。
+# 消えたのが句読点などだけで、文字が1つも残らないものは部分列とみなさない。
+# bin/voice-draft が、LLM が言い回しを変えていないかを確かめるのに使う
+
+if [ $# -ne 2 ]; then
+  echo "使い方: voice-draft-check <文字起こしのファイル> <整えた文章のファイル>" >&2
+  exit 2
+fi
+
+python3 - "$1" "$2" <<'EOF'
+import sys
+import unicodedata
+
+
+def letters(path):
+    with open(path, encoding="utf-8") as f:
+        text = unicodedata.normalize("NFKC", f.read())
+    # P*: 句読点・括弧、S*: 記号、Z*: 空白、Cc: 改行などの制御文字
+    return [c for c in text if unicodedata.category(c)[0] not in "PSZ" and unicodedata.category(c) != "Cc"]
+
+
+raw = letters(sys.argv[1])
+clean = letters(sys.argv[2])
+if not clean:
+    sys.exit(1)
+it = iter(raw)
+sys.exit(0 if all(c in it for c in clean) else 1)
+EOF
