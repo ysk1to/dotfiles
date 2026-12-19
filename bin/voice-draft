@@ -169,6 +169,12 @@ else
   # キーは1文字ずつ読む（Enter を待たない）。Enter か入力の終わりで止める
   while IFS= read -r -s -n 1 key; do
     [ -z "$key" ] && break
+    # 日本語入力がオンだと、スペースキーは全角スペース（U+3000、E3 80 80）を送る。
+    # /bin/bash 3.2 の read -n 1 は1バイトずつ読むので、残りの2バイトも読んで半角と同じに扱う
+    if [ "$key" = $'\xe3' ]; then
+      IFS= read -r -s -n 2 rest
+      [ "$rest" = $'\x80\x80' ] && key=" "
+    fi
     [ "$key" = " " ] || continue
     if [ -n "$rec_pid" ]; then
       stop_part
