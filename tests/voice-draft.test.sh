@@ -308,6 +308,13 @@ assert_eq "端末で一時停止を挟むと、録音を2回に分けて録る" 
   "$(grep -L -x concat "$tmp"/ffmpeg.*.args 2> /dev/null | wc -l | tr -d ' ')"
 assert_eq "端末で Enter を押すと終わって原稿を保存する" '今日はブログの原稿を書きます。' "$(cat "$md" 2>/dev/null)"
 
+# 日本語入力がオンだと、スペースキーは全角スペース（U+3000）を送る。これでも一時停止・再開する
+pause_keys_fullwidth() { sleep 1; printf '\xe3\x80\x80'; sleep 1; printf '\xe3\x80\x80'; sleep 1; printf '\r'; }
+setup
+out=$(run_tty pause_keys_fullwidth --keep-wav "$tmp/out")
+assert_eq "端末で全角スペースを押すと一時停止する" yes "$(grep -q '一時停止しています' <<< "$out" && echo yes || echo no)"
+assert_eq "端末でもう一度全角スペースを押すと再開する" yes "$(grep -q '再開しました' <<< "$out" && echo yes || echo no)"
+
 # 端末の録音中の表示でも、一時停止の間は「一時停止中」と出す
 pause_keys_live() { sleep 1; printf ' '; sleep 1.5; printf '\r'; }
 setup
