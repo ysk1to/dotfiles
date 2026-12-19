@@ -1,11 +1,14 @@
 #!/bin/bash
 # 使い方: voice-draft-live <区切りのフォルダ> <whisper のモデル>
 # bin/voice-draft が録音中に裏で動かし、止めるときに SIGTERM を送る。標準エラー出力（端末）に次を出す。
-#   - 経過の時間と声の大きさのメーター（例「録音中 0:42 ▁▃▆▃▁」）。同じ行を書き換える
+#   - 経過の時間と声の大きさのメーター（例「録音中 0:42 ▁▃▆▃▁」）。同じ行を書き換える。
+#     一時停止の間は「一時停止中 0:42」と出す。経過は、録った声の大きさの数（0.1秒ごとに1つ）から数えるので、
+#     止めている間の時間は入らない
 #   - 区切りの WAV が閉じるごとに whisper-cli で文字にしたもの。経過の行の上に順に足す
-# 区切りのフォルダには、録音の ffmpeg が次を書く。
-#   segments.list  閉じた区切りの WAV の名前（1行に1つ。ffmpeg の -segment_list）
-#   levels.txt     0.1秒ごとの声の大きさ（astats の RMS_level を ametadata で書いたもの）
+# 区切りのフォルダには、録音の ffmpeg が部分（一時停止で分かれた録音。番号は 000 から）ごとに次を書く。
+#   segments.<部分>.list  閉じた区切りの WAV の名前（1行に1つ。ffmpeg の -segment_list）
+#   levels.<部分>.txt     0.1秒ごとの声の大きさ（astats の RMS_level を ametadata で書いたもの）
+# 一時停止の間は、bin/voice-draft がフォルダに paused を置く。
 # 区切りの文字起こしは確認のための表示だけに使う。原稿は、止めたあとに全体の WAV から作る。
 # 文字起こしが録音に追いつかなくても録音は止めず、遅れた分は順に出す。止めたら残りは捨てる
 
@@ -15,8 +18,6 @@ if [ $# -ne 2 ]; then
 fi
 dir="$1"
 model="$2"
-list="$dir/segments.list"
-levels="$dir/levels.txt"
 texts="$dir/texts.txt"
 : > "$texts"
 
@@ -25,7 +26,7 @@ transcribe() {
   local done=0 name base text wp=""
   trap 'kill "$wp" 2> /dev/null; exit 0' TERM
   while :; do
-    name=$(sed -n "$((done + 1))p" "$list" 2> /dev/null)
+    name=$(cat "$dir"/segments.*.list 2> /dev/null | sed -n "$((done + 1))p")
     if [ -z "$name" ]; then
       sleep 0.2
       continue
@@ -43,13 +44,31 @@ transcribe() {
   done
 }
 
-# 直近10個（約1秒分）の声の大きさを ▁〜█ で表す。-60dB 以下は ▁、0dB は █
+# 0.1秒ごとの声の大きさ（dB）を、録った順にすべて出す。-inf（まったくの無音）は -90 にする
+levels() {
+  cat "$dir"/levels.*.txt 2> /dev/null | sed -n 's/^lavfi\.astats\.Overall\.RMS_level=//p' |
+    awk '{ print ($0 ~ /inf|nan/) ? -90 : $0 + 0 }'
+}
+
+# 直近10個（約1秒分）の声の大きさを ▁〜█ で表す。
+# マイクごとに無音の大きさが違い（-60dB より静かなものも、-30dB ほどあるものもある）、決まった幅で割り当てると
+# 話し声と無音が同じ高さに並ぶ。そこで直近60秒の下から1割の値を無音の基準にし、
+# 基準 +2dB までを ▁、そこから 15dB の幅を ▁〜█ に割り当てる（1段が約2dB）
 meter() {
-  tail -n 20 "$levels" 2> /dev/null | sed -n 's/^lavfi\.astats\.Overall\.RMS_level=//p' | tail -n 10 |
+  levels | tail -n 600 |
     awk 'BEGIN { split("▁ ▂ ▃ ▄ ▅ ▆ ▇ █", b, " ") }
-      { db = ($0 ~ /inf|nan/) ? -60 : $0 + 0
-        i = int((db + 60) / 60 * 8); if (i < 0) i = 0; if (i > 7) i = 7
-        printf "%s", b[i + 1] }'
+      { v[NR] = $1 }
+      END {
+        if (NR == 0) exit
+        for (i = 1; i <= NR; i++) s[i] = v[i]
+        # 下から1割の値（並べ替えは数が少ないので挿入ソートで足りる）
+        for (i = 2; i <= NR; i++) { x = s[i]; for (j = i - 1; j >= 1 && s[j] > x; j--) s[j + 1] = s[j]; s[j + 1] = x }
+        floor = s[int((NR - 1) * 0.1) + 1]
+        for (i = (NR > 10 ? NR - 9 : 1); i <= NR; i++) {
+          k = int((v[i] - floor - 2) / 15 * 8); if (k < 0) k = 0; if (k > 7) k = 7
+          printf "%s", b[k + 1]
+        }
+      }'
 }
 
 transcribe &
@@ -57,7 +76,6 @@ worker=$!
 trap 'kill "$worker" 2> /dev/null; wait "$worker" 2> /dev/null; printf "\r\033[K" >&2; exit 0' TERM
 
 shown=0
-SECONDS=0
 while :; do
   total=$(wc -l < "$texts" | tr -d ' ')
   if [ "$total" -gt "$shown" ]; then
@@ -67,6 +85,11 @@ while :; do
     done
     shown=$total
   fi
-  printf '\r\033[K録音中 %d:%02d %s' $((SECONDS / 60)) $((SECONDS % 60)) "$(meter)" >&2
+  sec=$(($(levels | wc -l) / 10))
+  if [ -e "$dir/paused" ]; then
+    printf '\r\033[K一時停止中 %d:%02d（スペースで再開、Enter で終わる）' $((sec / 60)) $((sec % 60)) >&2
+  else
+    printf '\r\033[K録音中 %d:%02d %s' $((sec / 60)) $((sec % 60)) "$(meter)" >&2
+  fi
   sleep 0.2
 done
