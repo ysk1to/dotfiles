@@ -1,7 +1,9 @@
 #!/bin/bash
-# ffmpeg・whisper-cpp・jq・curl が必要（Brewfile に記載）
+# ffmpeg・whisper.cpp・jq・curl が必要（Brewfile に記載）
 # 声で話した原稿を、言い回しを変えずに文字にする。
-#   1. Mac のマイクで録音する（Enter で止める）。ffmpeg（avfoundation）で 16kHz mono の WAV にする
+#   1. Mac のマイクで録音する（Enter で止める）。ffmpeg（avfoundation）で 16kHz mono の WAV にする。
+#      端末では録音中に、経過の時間・声の大きさ・区切り（既定10秒）ごとの文字起こしを出す（voice-draft-live）。
+#      区切りの文字起こしは確認のためだけで、原稿は止めたあとに全体の WAV から作る
 #   2. whisper.cpp（whisper-cli）で、日本語として文字にする
 #   3. Anthropic 互換の API の LLM に、つなぎ言葉と言い直しだけを消してもらう
 #   4. 整えた文章が文字起こしの部分列か（文字を消しただけか）を voice-draft-check で確かめる。
@@ -20,6 +22,8 @@
 #   VOICE_DRAFT_LLM_MODEL     LLM のモデル名
 #   VOICE_DRAFT_LLM_KEY_ITEM  API の鍵を置いた Keychain の項目名（security add-generic-password -s <項目名> -a "$USER" -w '<鍵>'）
 #   VOICE_DRAFT_KEEP_WAV      1 なら --keep-wav と同じ
+#   VOICE_DRAFT_LIVE          録音中の表示。1 なら出す、0 なら出さない。既定は標準エラー出力が端末のときだけ出す
+#   VOICE_DRAFT_SEGMENT_SEC   録音中に文字にする区切りの秒数（既定 10）
 
 set -u
 
@@ -41,7 +45,7 @@ model="${VOICE_DRAFT_MODEL:-$HOME/.local/share/whisper-cpp/ggml-large-v3-turbo.b
 
 # -- 前の確かめ ----------------------------------------------------------------
 if ! command -v whisper-cli > /dev/null; then
-  echo "whisper-cli がありません。brew install whisper-cpp で入れてください" >&2
+  echo "whisper-cli がありません。brew install whisper.cpp で入れてください" >&2
   exit 1
 fi
 if [ ! -f "$model" ]; then
@@ -69,20 +73,51 @@ while [ -e "$base.md" ] || [ -e "$base.raw.txt" ]; do
 done
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+rec_pid=""
+live_pid=""
+# Ctrl-C などで途中で終わっても、裏の録音と表示を残さない
+trap 'kill $rec_pid $live_pid 2> /dev/null; rm -rf "$work"' EXIT
 
 # -- 1. 録音 -------------------------------------------------------------------
 if [ -n "$input" ]; then
   wav="$input"
 else
   wav="$base.wav"
-  ffmpeg -nostdin -loglevel error -f avfoundation -i ":${VOICE_DRAFT_MIC:-0}" -ac 1 -ar 16000 -y "$wav" &
-  rec_pid=$!
+  live="${VOICE_DRAFT_LIVE:-}"
+  if [ "$live" != 0 ] && [ "$live" != 1 ]; then
+    if [ -t 2 ]; then live=1; else live=0; fi
+  fi
+  if [ "$live" = 1 ]; then
+    # マイクを開くのはこの ffmpeg の1つだけ。全体の WAV・区切りの WAV・0.1秒ごとの声の大きさを、
+    # 同じ音から書く。ametadata の direct=1 は、声の大きさを溜めずにすぐファイルに書くため
+    seg_dir="$work/live"
+    mkdir "$seg_dir"
+    ffmpeg -nostdin -loglevel error -f avfoundation -i ":${VOICE_DRAFT_MIC:-0}" \
+      -filter_complex "[0:a]aresample=16000,aformat=channel_layouts=mono,asplit=3[full][seg][lv];[lv]asetnsamples=n=1600:p=0,astats=metadata=1:reset=1:measure_overall=RMS_level:measure_perchannel=none,ametadata=mode=print:key=lavfi.astats.Overall.RMS_level:file=$seg_dir/levels.txt:direct=1,anullsink" \
+      -map "[full]" -y "$wav" \
+      -map "[seg]" -f segment -segment_time "${VOICE_DRAFT_SEGMENT_SEC:-10}" \
+      -segment_list "$seg_dir/segments.list" -segment_list_type flat -y "$seg_dir/seg_%04d.wav" &
+    rec_pid=$!
+  else
+    ffmpeg -nostdin -loglevel error -f avfoundation -i ":${VOICE_DRAFT_MIC:-0}" -ac 1 -ar 16000 -y "$wav" &
+    rec_pid=$!
+  fi
   echo "録音しています。Enter で止めます。" >&2
+  if [ "$live" = 1 ]; then
+    "$(dirname "$0")/voice-draft-live" "$seg_dir" "$model" < /dev/null &
+    live_pid=$!
+  fi
   read -r _
   # バックグラウンドのジョブは SIGINT を無視するので、SIGTERM で止める（ffmpeg は WAV を書き終えてから終わる）
   kill -TERM "$rec_pid" 2> /dev/null
   wait "$rec_pid" 2> /dev/null
+  rec_pid=""
+  # 録音中の表示を止める。文字にしていない区切りは待たずに捨てる
+  if [ -n "$live_pid" ]; then
+    kill -TERM "$live_pid" 2> /dev/null
+    wait "$live_pid" 2> /dev/null
+    live_pid=""
+  fi
   if [ ! -s "$wav" ]; then
     echo "録音できませんでした。マイクの権限（システム設定 → プライバシーとセキュリティ → マイク）を確かめてください" >&2
     rm -f "$wav"

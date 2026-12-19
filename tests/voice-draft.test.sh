@@ -50,12 +50,17 @@ setup() {
   cat > "$tmp/fakebin/whisper-cli" <<'EOF'
 #!/bin/bash
 of=""
+f=""
 while [ $# -gt 0 ]; do
   [ "$1" = "-of" ] && of="$2"
+  [ "$1" = "-f" ] && f="$2"
   shift
 done
-printf '%s\n' "$FAKE_RAW" > "$of.txt"
-echo "$*" > /dev/null
+# 区切りの WAV（seg_ で始まる）には、その名前を入れた文字起こしを返す
+case "$(basename "$f")" in
+  seg_*) printf ' 区切り:%s\n' "$(basename "$f")" > "$of.txt" ;;
+  *) printf '%s\n' "$FAKE_RAW" > "$of.txt" ;;
+esac
 EOF
   cat > "$tmp/fakebin/curl" <<'EOF'
 #!/bin/bash
@@ -69,12 +74,32 @@ EOF
 #!/bin/bash
 echo "test-key"
 EOF
-  # ffmpeg は最後の引数（出力の WAV）を書き、止められるまで待つ
+  # ffmpeg は出力の WAV（.wav で終わり % を含まない引数）を書き、止められるまで待つ。
+  # 受け取った引数を ffmpeg.args に残す。-segment_list があれば、そのフォルダに
+  # 声の大きさ（levels.txt）と区切りの WAV を書き、閉じた区切りを一覧に足す
   cat > "$tmp/fakebin/ffmpeg" <<'EOF'
 #!/bin/bash
-for last; do :; done
-echo "wav" > "$last"
 trap 'exit 0' TERM
+printf '%s\n' "$@" > "$FAKE_DIR/ffmpeg.args"
+list=""
+prev=""
+for a in "$@"; do
+  case "$a" in
+    *%*) ;;
+    *.wav) echo "wav" > "$a" ;;
+  esac
+  [ "$prev" = "-segment_list" ] && list="$a"
+  prev="$a"
+done
+if [ -n "$list" ]; then
+  dir=$(dirname "$list")
+  printf 'frame:0 pts:0 pts_time:0\nlavfi.astats.Overall.RMS_level=-inf\nframe:1 pts:1600 pts_time:0.1\nlavfi.astats.Overall.RMS_level=-5.0\n' > "$dir/levels.txt"
+  echo "wav" > "$dir/seg_0000.wav"
+  echo "seg_0000.wav" >> "$list"
+  sleep 0.3
+  echo "wav" > "$dir/seg_0001.wav"
+  echo "seg_0001.wav" >> "$list"
+fi
 while :; do sleep 0.1; done
 EOF
   chmod +x "$tmp/fakebin/"*
@@ -87,7 +112,7 @@ EOF
 }
 
 run() {
-  PATH="$tmp/fakebin:$PATH" VOICE_DRAFT_MODEL="$model" \
+  PATH="$tmp/fakebin:$PATH" VOICE_DRAFT_MODEL="$model" VOICE_DRAFT_LIVE="${TEST_LIVE:-}" \
     VOICE_DRAFT_LLM_URL="http://llm.example:8080" VOICE_DRAFT_LLM_MODEL="test-model" \
     VOICE_DRAFT_LLM_KEY_ITEM="test-item" "$bin/voice-draft" "$@" 2>&1
 }
@@ -157,6 +182,42 @@ setup
 { sleep 1; printf '\n'; } | run --keep-wav "$tmp/out" > /dev/null
 md=$(only_md)
 assert_eq "--keep-wav で録音の WAV を .md の横に残す" yes "$([ -f "${md%.md}.wav" ] && echo yes || echo no)"
+
+# 録音中の表示: 経過の時間・声の大きさ・区切りごとの文字起こし。
+# テストの出力は端末ではないので、VOICE_DRAFT_LIVE=1 で表示を出させる
+setup
+out=$({ sleep 1.5; printf '\n'; } | TEST_LIVE=1 run "$tmp/out")
+assert_eq "録音中は経過の時間を出す" yes "$(grep -q '録音中 0:0[0-9]' <<< "$out" && echo yes || echo no)"
+assert_eq "経過の行は同じ行を書き換える" yes "$(grep -q $'\r\033\\[K録音中' <<< "$out" && echo yes || echo no)"
+assert_eq "声の大きさのメーターを出す（無音は ▁、大きい声は █）" yes \
+  "$(grep -q '録音中 0:0[0-9] .*▁.*█' <<< "$out" && echo yes || echo no)"
+assert_eq "区切りの WAV が閉じるごとに文字起こしを足す" yes \
+  "$(grep -q '区切り:seg_0000.wav' <<< "$out" && grep -q '区切り:seg_0001.wav' <<< "$out" && echo yes || echo no)"
+assert_eq "区切りの文字起こしは順に出す" yes \
+  "$([ "$(grep -n '区切り:seg_0000' <<< "$out" | cut -d: -f1)" -lt "$(grep -n '区切り:seg_0001' <<< "$out" | cut -d: -f1)" ] && echo yes || echo no)"
+assert_eq "マイクを開く ffmpeg は1つで、区切りの WAV も書く" yes \
+  "$(grep -qx -- '-segment_list' "$tmp/ffmpeg.args" && grep -qx 'segment' "$tmp/ffmpeg.args" && echo yes || echo no)"
+assert_eq "区切りの長さの既定は10秒" yes "$(grep -A1 -x -- '-segment_time' "$tmp/ffmpeg.args" | grep -qx 10 && echo yes || echo no)"
+md=$(only_md)
+assert_eq "止めたあとは全体の WAV から原稿を作る" '今日はブログの原稿を書きます。' "$(cat "$md" 2>/dev/null)"
+assert_eq "区切りの文字起こしは原稿に使わない" "$raw" "$(cat "${md%.md}.raw.txt" 2>/dev/null)"
+
+# 区切りの長さは VOICE_DRAFT_SEGMENT_SEC で変える
+setup
+{ sleep 0.5; printf '\n'; } | TEST_LIVE=1 VOICE_DRAFT_SEGMENT_SEC=5 run "$tmp/out" > /dev/null
+assert_eq "VOICE_DRAFT_SEGMENT_SEC で区切りの長さを変える" yes \
+  "$(grep -A1 -x -- '-segment_time' "$tmp/ffmpeg.args" | grep -qx 5 && echo yes || echo no)"
+
+# 端末でないとき（既定）と --input のときは、書き換えの表示を出さない
+setup
+out=$({ sleep 1; printf '\n'; } | run "$tmp/out")
+assert_eq "端末でないときは経過の行を出さない" no "$(grep -q '録音中 ' <<< "$out" && echo yes || echo no)"
+assert_eq "端末でないときは行を書き換えない" no "$(grep -q $'\033\\[K' <<< "$out" && echo yes || echo no)"
+assert_eq "端末でないときは区切りの WAV を書かない" no "$(grep -qx -- '-segment_list' "$tmp/ffmpeg.args" && echo yes || echo no)"
+setup
+out=$(TEST_LIVE=1 run --input "$wav" "$tmp/out")
+assert_eq "--input のときは経過の行を出さない" no "$(grep -q '録音中 ' <<< "$out" && echo yes || echo no)"
+assert_eq "--input のときは ffmpeg を呼ばない" no "$([ -f "$tmp/ffmpeg.args" ] && echo yes || echo no)"
 
 # モデルがなければ、取得の手順を表示して止める
 setup

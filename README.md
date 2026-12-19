@@ -56,6 +56,7 @@ macOS用の設定ファイル管理リポジトリ
 - `bin/tmux-help` - tmuxの使い方（キーの割り当てと画面の見かた）を用途ごとにまとめて出す。`C-q + ?`でポップアップに開く。`.tmux.conf`にキーを足したらここにも足す（足し忘れはテストで気づく）
 - `bin/voice-draft` - 声で話した原稿を、言い回しを変えずに文字にする。Macのマイクで録音し（Enterで止める）、whisper.cpp（`whisper-cli`）で文字にし、Anthropic互換のAPIのLLMに、つなぎ言葉と言い直しだけを消してもらう。整えた文章が文字起こしの部分列（文字を消しただけ。句読点・空白・改行の足し引きは許す）でないときと、LLMにつながらないときは、文字起こしをそのまま使う。`YYYY-MM-DD-HHMM.md`で保存し、生の文字起こしを`.raw.txt`で横に残す。部分列の確かめは`bin/voice-draft-check`
   - 使い方: `voice-draft [--keep-wav] [--input <WAV>] [保存先]`。保存先は、引数がなければ`VOICE_DRAFT_DIR`、それもなければカレントディレクトリ。録音のWAVは既定で消し、`--keep-wav`で残す
+  - 録音中は、経過の時間と声の大きさのメーター（例`録音中 0:42 ▁▃▆▃▁`）を同じ行に書き換えて出し、録音を区切り（既定10秒。`VOICE_DRAFT_SEGMENT_SEC`で変える）ごとに文字にして、その上に足していく（`bin/voice-draft-live`）。マイクを開くffmpegは1つで、全体のWAVと区切りのWAVを両方書く。区切りの文字起こしは確認のためだけで、原稿は止めたあとに全体のWAVから作る。端末でないときと`--input`のときは出さない（`VOICE_DRAFT_LIVE=1`で出す、`0`で出さない）
   - 準備: whisperのモデルを`~/.local/share/whisper-cpp/ggml-large-v3-turbo.bin`に置く（場所は`VOICE_DRAFT_MODEL`で変えられる。ないときは取得のコマンドを表示して止まる）。初回はターミナルにマイクの権限を与える
   - LLMは環境変数で渡し、`~/.zprofile.local`などに書く。例: `export VOICE_DRAFT_LLM_URL=http://localhost:8080`、`export VOICE_DRAFT_LLM_MODEL=<モデル名>`、`export VOICE_DRAFT_LLM_KEY_ITEM=<Keychainの項目名>`（鍵は`security add-generic-password -s <項目名> -a "$USER" -w '<鍵>'`で置く）。`VOICE_DRAFT_LLM_URL`がなければ整えずに保存する
 - `bin/tmux-weather` - wttr.inの天気を、地名を除いてキャッシュしてtmuxに表示（既定30分。地点は環境変数`TMUX_WEATHER_LOCATION`で指定し、`~/.zprofile.local`などに書く）
