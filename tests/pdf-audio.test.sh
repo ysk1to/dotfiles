@@ -336,6 +336,60 @@ assert_eq "長すぎる発言は何番目かを出す" yes "$(printf '%s' "$msg"
 printf '%.0sあ' $(seq 1334) > "$tmp_root/prompt-big.txt"
 printf 'A\tはい。\n' | text gemini-requests "$tmp_root/greq4" m Charon Kore "$tmp_root/prompt-big.txt" >/dev/null 2>&1
 assert_eq "話し方の指示が4000バイトを超えるなら 1 で止まる" 1 "$?"
+printf 'A\t落ち着いて説明する。\nB\t興味を持って聞く。\n' > "$tmp_root/style.tsv"
+printf 'A\tはい。\n' | text gemini-requests "$tmp_root/greq5" m Charon Kore "$tmp_root/style.tsv" >/dev/null
+assert_eq "話し手ごとの指示（A<TAB>…・B<TAB>…）は、Host と Guest の指示として prompt に入れる" "Host（解説役）: 落ち着いて説明する。
+Guest（聞き手役）: 興味を持って聞く。" "$(json_get "$tmp_root/greq5/0001.json" input.prompt)"
+
+# -- Agent Platform の generateContent のリクエスト（generate-requests） ----------------
+# Gemini 3.8 の音声モデルは generateContent で頼む。話し方の指示は発言ごとの speechMetadata.style
+areq="$tmp_root/areq"
+assert_eq "generateContent でも短い台本は1つのリクエストにまとめ、件数を出す" 1 \
+  "$(printf 'A\t今日は「設計」の話です。\nB\tよろしくお願いします。\n' | text generate-requests "$areq" Charon Kore "$tmp_root/style.tsv")"
+assert_eq "発言を parts の text に入れる" "今日は「設計」の話です。" "$(json_get "$areq/0001.json" contents.0.parts.0.text)"
+assert_eq "A の発言の話し手は Host" "Host" "$(json_get "$areq/0001.json" contents.0.parts.0.speechMetadata.speaker)"
+assert_eq "B の発言の話し手は Guest" "Guest" "$(json_get "$areq/0001.json" contents.0.parts.1.speechMetadata.speaker)"
+assert_eq "A の発言には A の話し方の指示を style に入れる" "落ち着いて説明する。" "$(json_get "$areq/0001.json" contents.0.parts.0.speechMetadata.style)"
+assert_eq "B の発言には B の話し方の指示を style に入れる" "興味を持って聞く。" "$(json_get "$areq/0001.json" contents.0.parts.1.speechMetadata.style)"
+assert_eq "contents の role は user" "user" "$(json_get "$areq/0001.json" contents.0.role)"
+assert_eq "音声で返すよう頼む" "AUDIO" "$(json_get "$areq/0001.json" generationConfig.responseModalities.0)"
+assert_eq "Host の声は A の声（generateContent）" "Host=Charon" \
+  "$(printf '%s=%s' "$(json_get "$areq/0001.json" generationConfig.speechConfig.multiSpeakerVoiceConfig.speakerVoiceConfigs.0.speaker)" "$(json_get "$areq/0001.json" generationConfig.speechConfig.multiSpeakerVoiceConfig.speakerVoiceConfigs.0.voiceConfig.voice)")"
+assert_eq "Guest の声は B の声（generateContent）" "Guest=Kore" \
+  "$(printf '%s=%s' "$(json_get "$areq/0001.json" generationConfig.speechConfig.multiSpeakerVoiceConfig.speakerVoiceConfigs.1.speaker)" "$(json_get "$areq/0001.json" generationConfig.speechConfig.multiSpeakerVoiceConfig.speakerVoiceConfigs.1.voiceConfig.voice)")"
+assert_eq "temperature などの生成の値は送らない" no \
+  "$(grep -q 'temperature\|topP\|topK' "$areq/0001.json" && echo yes || echo no)"
+printf '技術書を解説する対話。\n落ち着いて話す。\n' > "$tmp_root/plain-style.txt"
+printf 'A\tはい。\nB\tええ。\n' | text generate-requests "$tmp_root/areq2" Charon Kore "$tmp_root/plain-style.txt" >/dev/null
+assert_eq "話し手ごとの指示がなければ、ファイル全体を両方の style に使う" "技術書を解説する対話。 落ち着いて話す。|技術書を解説する対話。 落ち着いて話す。" \
+  "$(json_get "$tmp_root/areq2/0001.json" contents.0.parts.0.speechMetadata.style)|$(json_get "$tmp_root/areq2/0001.json" contents.0.parts.1.speechMetadata.style)"
+assert_eq "generateContent でも発言の文字が合わせて3600バイトを超えないよう分ける" 3 \
+  "$(for i in 1 2 3 4 5 6 7 8 9; do printf 'A\t%s\n' "$utt"; done | text generate-requests "$tmp_root/areq3" Charon Kore "$tmp_root/style.tsv")"
+printf 'A\tはい。\nB\t%s\n' "$big" | text generate-requests "$tmp_root/areq4" Charon Kore "$tmp_root/style.tsv" >/dev/null 2>&1
+assert_eq "generateContent でも1発言で3600バイトを超えるなら 1 で止まる" 1 "$?"
+
+# -- generateContent の応答（generate-audio） --------------------------------------
+# 16bit・モノラル・24000Hz の WAV を作る。<PCM の文字>
+mkwav() {
+  perl -e 'my $d = $ARGV[0]; print "RIFF", pack("V", 36 + length $d), "WAVEfmt ", pack("VvvVVvv", 16, 1, 1, 24000, 48000, 2, 16), "data", pack("V", length $d), $d' "$1"
+}
+w1=$(mkwav abcd | base64)
+w2=$(mkwav efgh | base64)
+printf '{"candidates":[{"content":{"role":"model","parts":[{"inlineData":{"mimeType":"audio/wav","data":"%s"}}]}}],"usageMetadata":{"promptTokenCount":25,"candidatesTokenCount":133,"candidatesTokensDetails":[{"modality":"AUDIO","tokenCount":113},{"modality":"TEXT","tokenCount":20}]}}' "$w1" > "$tmp_root/gen1.json"
+text generate-audio "$tmp_root/gen1.wav" < "$tmp_root/gen1.json"
+assert_eq "応答の音声（inlineData）を戻して書く" "$(mkwav abcd | base64)" "$(base64 < "$tmp_root/gen1.wav" 2>/dev/null)"
+assert_eq "使用量（入力・出力・うち音声のトークン）を .usage に書く" "25	133	113" "$(cat "$tmp_root/gen1.usage" 2>/dev/null)"
+printf '{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"audio/wav","data":"%s"}},{"inlineData":{"mimeType":"audio/wav","data":"%s"}}]}}]}' "$w1" "$w2" > "$tmp_root/gen2.json"
+text generate-audio "$tmp_root/gen2.wav" < "$tmp_root/gen2.json"
+assert_eq "音声が複数の parts に分かれていれば、1つの WAV につなぐ" "$(mkwav abcdefgh | base64)" "$(base64 < "$tmp_root/gen2.wav" 2>/dev/null)"
+printf '{"error":{"code":403,"message":"課金が無効です"}}' > "$tmp_root/gen3.json"
+msg=$(text generate-audio "$tmp_root/gen3.wav" < "$tmp_root/gen3.json" 2>&1)
+code=$?
+assert_eq "generateContent の応答に音声がなければ 1 で止まる" 1 "$code"
+assert_eq "generateContent の誤りの文面を出す" yes "$(printf '%s' "$msg" | grep -q '課金が無効です' && echo yes || echo no)"
+printf '{"candidates":[{"finishReason":"OTHER","content":{"parts":[{"text":"x"}]}}]}' > "$tmp_root/gen4.json"
+msg=$(text generate-audio "$tmp_root/gen4.wav" < "$tmp_root/gen4.json" 2>&1)
+assert_eq "音声のない応答は止まった理由（finishReason）を出す" yes "$(printf '%s' "$msg" | grep -q 'OTHER' && echo yes || echo no)"
 
 # -- 発言の字数（chars） ----------------------------------------------------------
 assert_eq "台本の発言の字数を合わせて出す（話し手と行の数は数えない）" 10 "$(printf 'A\tはい、どうも。\nB\tへえ。\n' | text chars)"
@@ -472,7 +526,7 @@ EOF
 # -o の先に応答を書き、-w の代わりに状態の番号を出す。FAKE_CURL_STATUS で失敗させる
 cat > "$dlgbin/curl" <<'EOF'
 #!/bin/bash
-out="" data=""
+out="" data="" url="${*: -1}"
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) out="$2"; shift ;;
@@ -483,7 +537,10 @@ while [ $# -gt 0 ]; do
 done
 n="$FAKE_LOG/req.$$"
 cp "$data" "$n"
-if [ "${FAKE_CURL_STATUS:-200}" = 200 ]; then
+echo "$url" >> "$FAKE_LOG/urls"
+if [ "${FAKE_CURL_STATUS:-200}" = 200 ] && [[ "$url" == *:generateContent ]]; then
+  printf '{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"audio/wav","data":"%s"}}]}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":120,"candidatesTokensDetails":[{"modality":"AUDIO","tokenCount":100},{"modality":"TEXT","tokenCount":20}]}}' "$(printf 'RIFF' | base64)" > "$out"
+elif [ "${FAKE_CURL_STATUS:-200}" = 200 ]; then
   printf '{"audioContent": "%s"}' "$(printf 'RIFF' | base64)" > "$out"
 elif [ "$FAKE_CURL_STATUS" = 400 ]; then
   printf '{"error": {"code": 400, "message": "This request contains sentences that are too long."}}' > "$out"
@@ -585,22 +642,57 @@ reset_log
 dlg -m dialogue -e chirp -p proj -c 1 >/dev/null 2>&1
 assert_eq "音声化に失敗した節は、次の回に作り直す" 1 "$(curl_calls)"
 
-# -- 対話の形の Gemini の音声（既定のエンジン） ----------------------------------
+# -- 対話の形の Gemini の音声（既定のエンジン。Agent Platform の generateContent） --------
+apdf="$tmp_root/agem/book.pdf"
+awork="$tmp_root/agem/book.audio"
+mkdir -p "$awork/dialogue"
+: > "$apdf"
+adlg() {
+  PATH="$dlgbin:$PATH" "$skill/pdf-audio.sh" -w "$awork" -m dialogue -p proj "$@" "$apdf"
+}
+printf 'A\tはじめの節です。%s。\nB\tなるほど。\n' "$(printf '%.0sい' $(seq 120))" > "$awork/dialogue/001.tsv"
+printf 'A\tつぎの節です。\n' > "$awork/dialogue/002.tsv"
+reset_log
+msg=$(adlg 2>&1 >/dev/null)
+assert_eq "既定のエンジンは Gemini（generateContent）で、100字を超える文の台本も通す" 0 "$?"
+assert_eq "generateContent は節の発言をまとめて1回で頼む" 2 "$(curl_calls)"
+assert_eq "既定のモデルは gemini-3.8-flash-lite-tts で、Agent Platform の generateContent に頼む" \
+  "https://aiplatform.googleapis.com/v1/projects/proj/locations/global/publishers/google/models/gemini-3.8-flash-lite-tts:generateContent" \
+  "$(sort -u "$log/urls")"
+assert_eq "generateContent の既定の声は A が Charon、B が Kore" yes \
+  "$(grep -q '"speaker":"Host","voiceConfig":{"voice":"Charon"}' "$log"/req.* && grep -q '"speaker":"Guest","voiceConfig":{"voice":"Kore"}' "$log"/req.* && echo yes || echo no)"
+assert_eq "既定の話し方の指示（スキルの dialogue-prompt.txt）の A の行を、A の発言の style に入れる" \
+  "$(sed -n 's/^A\t//p' "$skill/dialogue-prompt.txt")" \
+  "$(for f in "$log"/req.*; do json_get "$f" contents.0.parts.0.speechMetadata.style; echo; done | sort -u)"
+assert_eq "generateContent のトークンの使用量を出す" yes \
+  "$(printf '%s' "$msg" | grep -q 'トークン: 入力 20、出力 240（うち音声 200）' && echo yes || echo no)"
+reset_log
+adlg >/dev/null 2>&1
+assert_eq "generateContent でも台本が前の回と同じ節は作り直さない" 0 "$(curl_calls)"
+reset_log
+adlg -M gemini-3.8-flash-tts -c 2 >/dev/null 2>&1
+assert_eq "-M のモデルを URL に入れる" "https://aiplatform.googleapis.com/v1/projects/proj/locations/global/publishers/google/models/gemini-3.8-flash-tts:generateContent" "$(cat "$log/urls")"
+msg=$(FAKE_CURL_STATUS=403 adlg -f -c 1 2>&1 >/dev/null)
+assert_eq "generateContent で失敗したら 1 で止まる" 1 "$?"
+assert_eq "generateContent で失敗したら何番目のまとまりかと応答の誤りを出す" yes \
+  "$(printf '%s' "$msg" | grep -q '1番目のまとまり' && printf '%s' "$msg" | grep -q '課金が無効です' && echo yes || echo no)"
+
+# -- 対話の形の Cloud TTS の Gemini の音声（-e cloud-gemini） ----------------------------
 gpdf="$tmp_root/gem/book.pdf"
 gwork="$tmp_root/gem/book.audio"
 mkdir -p "$tmp_root/gem/book.audio/dialogue"
 : > "$gpdf"
 gdlg() {
-  PATH="$dlgbin:$PATH" "$skill/pdf-audio.sh" -w "$gwork" -m dialogue -p proj "$@" "$gpdf"
+  PATH="$dlgbin:$PATH" "$skill/pdf-audio.sh" -w "$gwork" -m dialogue -p proj -e cloud-gemini "$@" "$gpdf"
 }
 long_said=$(printf '%.0sい' $(seq 120))
 printf 'A\tはじめの節です。%s。\nB\tへえ、[laughs] なるほど。\n' "$long_said" > "$gwork/dialogue/001.tsv"
 printf 'A\tつぎの節です。\n' > "$gwork/dialogue/002.tsv"
 reset_log
 gdlg >/dev/null 2>&1
-assert_eq "既定のエンジンは Gemini で、100字を超える文の台本も通す" 0 "$?"
+assert_eq "-e cloud-gemini でも100字を超える文の台本を通す" 0 "$?"
 assert_eq "Gemini は節の発言をまとめて1回で頼む" 2 "$(curl_calls)"
-assert_eq "Gemini の既定のモデルは gemini-3.1-flash-tts-preview" yes \
+assert_eq "-e cloud-gemini の既定のモデルは gemini-3.1-flash-tts-preview" yes \
   "$(grep -q '"modelName":"gemini-3.1-flash-tts-preview"' "$log"/req.* && echo yes || echo no)"
 assert_eq "Gemini の既定の声は A が Charon、B が Kore" yes \
   "$(grep -q '"speakerAlias":"Host","speakerId":"Charon"' "$log"/req.* && grep -q '"speakerAlias":"Guest","speakerId":"Kore"' "$log"/req.* && echo yes || echo no)"
