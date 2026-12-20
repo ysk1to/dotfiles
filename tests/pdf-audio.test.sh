@@ -231,7 +231,7 @@ req="$tmp_root/req"
 assert_eq "発言ごとにリクエストを書き、件数を出す" 2 \
   "$(printf 'A\t今日は「設計」の話。\nB\tはい。\n' | text tts-requests "$req" ja-JP-Chirp3-HD-Charon ja-JP-Chirp3-HD-Kore)"
 json_get() {
-  perl -MJSON::PP -e 'local $/; open my $f, "<", $ARGV[0] or exit 1; my $v = JSON::PP->new->utf8->decode(<$f>); $v = $v->{$_} for split /\./, $ARGV[1]; binmode STDOUT, ":encoding(UTF-8)"; print $v' "$1" "$2"
+  perl -MJSON::PP -e 'local $/; open my $f, "<", $ARGV[0] or exit 1; my $v = JSON::PP->new->utf8->decode(<$f>); $v = ref $v eq "ARRAY" ? $v->[$_] : $v->{$_} for split /\./, $ARGV[1]; binmode STDOUT, ":encoding(UTF-8)"; print $v' "$1" "$2"
 }
 assert_eq "A の発言は A の声で頼む" "ja-JP-Chirp3-HD-Charon" "$(json_get "$req/0001.json" voice.name)"
 assert_eq "B の発言は B の声で頼む" "ja-JP-Chirp3-HD-Kore" "$(json_get "$req/0002.json" voice.name)"
@@ -258,6 +258,52 @@ file '0002.wav'
 file 'gap.wav'
 file '0003.wav'" "$(text concat-list 3 gap.wav)"
 assert_eq "発言が1つなら無音をはさまない" "file '0001.wav'" "$(text concat-list 1 gap.wav)"
+
+# -- 台本の1文の長さの検査を外す（script --no-sentence-check） -------------------
+assert_eq "--no-sentence-check なら100字を超える文も通す（Gemini は長い文を断らない）" 2 \
+  "$(printf 'A\tはい。\nB\t%s。\n' "$long_sentence" | text script --no-sentence-check | wc -l | tr -d ' ')"
+assert_eq "--no-sentence-check でも辞書を当てる" "A	ギットの話です。" \
+  "$(printf 'A\tGitの話です。\n' | text script --no-sentence-check "$skill/dict.tsv")"
+
+# -- Gemini の2人の会話のリクエスト（gemini-requests） ----------------------------
+greq="$tmp_root/greq"
+printf '技術書を紹介するポッドキャスト。\n楽しそうに話す。\n' > "$tmp_root/prompt.txt"
+assert_eq "短い台本は1つのリクエストにまとめ、件数を出す" 1 \
+  "$(printf 'A\t今日は「設計」の話。\nB\tへえ、[laughs] 楽しみ。\n' | text gemini-requests "$greq" gemini-x-tts Charon Kore "$tmp_root/prompt.txt")"
+assert_eq "A の発言は Host として送る" "Host" "$(json_get "$greq/0001.json" input.multiSpeakerMarkup.turns.0.speaker)"
+assert_eq "B の発言は Guest として送る" "Guest" "$(json_get "$greq/0001.json" input.multiSpeakerMarkup.turns.1.speaker)"
+assert_eq "発言の文字をそのまま入れる（[laughs] も残す）" "へえ、[laughs] 楽しみ。" "$(json_get "$greq/0001.json" input.multiSpeakerMarkup.turns.1.text)"
+assert_eq "話し方の指示を prompt に入れる" "技術書を紹介するポッドキャスト。
+楽しそうに話す。" "$(json_get "$greq/0001.json" input.prompt)"
+assert_eq "モデルを modelName で渡す" "gemini-x-tts" "$(json_get "$greq/0001.json" voice.modelName)"
+assert_eq "言語は ja-JP" "ja-JP" "$(json_get "$greq/0001.json" voice.languageCode)"
+assert_eq "Host の声は A の声" "Host=Charon" \
+  "$(printf '%s=%s' "$(json_get "$greq/0001.json" voice.multiSpeakerVoiceConfig.speakerVoiceConfigs.0.speakerAlias)" "$(json_get "$greq/0001.json" voice.multiSpeakerVoiceConfig.speakerVoiceConfigs.0.speakerId)")"
+assert_eq "Guest の声は B の声" "Guest=Kore" \
+  "$(printf '%s=%s' "$(json_get "$greq/0001.json" voice.multiSpeakerVoiceConfig.speakerVoiceConfigs.1.speakerAlias)" "$(json_get "$greq/0001.json" voice.multiSpeakerVoiceConfig.speakerVoiceConfigs.1.speakerId)")"
+assert_eq "Gemini の音声も LINEAR16 の 24000Hz で頼む" "LINEAR16 24000" \
+  "$(json_get "$greq/0001.json" audioConfig.audioEncoding) $(json_get "$greq/0001.json" audioConfig.sampleRateHertz)"
+# 1発言は 300字（900 バイト）。4発言で 3600 バイトちょうど、5発言目からは次のリクエストにする
+utt=$(printf '%.0sあ' $(seq 300))
+greq2="$tmp_root/greq2"
+assert_eq "発言の文字が合わせて3600バイトを超えないよう、発言の切れ目で分ける" 3 \
+  "$(for i in 1 2 3 4 5 6 7 8 9; do printf 'A\t%s\n' "$utt"; done | text gemini-requests "$greq2" m Charon Kore "$tmp_root/prompt.txt")"
+turns_of() {
+  perl -MJSON::PP -e 'local $/; open my $f, "<", $ARGV[0] or exit 1; print scalar @{ JSON::PP->new->utf8->decode(<$f>)->{input}{multiSpeakerMarkup}{turns} }' "$1"
+}
+assert_eq "分けたリクエストの発言の数は 4・4・1" "4 4 1" \
+  "$(echo "$(turns_of "$greq2/0001.json") $(turns_of "$greq2/0002.json") $(turns_of "$greq2/0003.json")")"
+big=$(printf '%.0sあ' $(seq 1201))
+msg=$(printf 'A\tはい。\nB\t%s\n' "$big" | text gemini-requests "$tmp_root/greq3" m Charon Kore "$tmp_root/prompt.txt" 2>&1 >/dev/null)
+code=$?
+assert_eq "1発言で3600バイトを超えるなら 1 で止まる" 1 "$code"
+assert_eq "長すぎる発言は何番目かを出す" yes "$(printf '%s' "$msg" | grep -q '2番目の発言' && echo yes || echo no)"
+printf '%.0sあ' $(seq 1334) > "$tmp_root/prompt-big.txt"
+printf 'A\tはい。\n' | text gemini-requests "$tmp_root/greq4" m Charon Kore "$tmp_root/prompt-big.txt" >/dev/null 2>&1
+assert_eq "話し方の指示が4000バイトを超えるなら 1 で止まる" 1 "$?"
+
+# -- 発言の字数（chars） ----------------------------------------------------------
+assert_eq "台本の発言の字数を合わせて出す（話し手と行の数は数えない）" 10 "$(printf 'A\tはい、どうも。\nB\tへえ。\n' | text chars)"
 
 # -- 取り出す範囲（crop） --------------------------------------------------------
 # pdftotext -bbox-layout の出力の形を作る。行は「xMin yMin xMax yMax 文字」。空の行でページを区切る
@@ -456,7 +502,7 @@ mkdir -p "$dwork/dialogue"
 printf 'A\tはじめの節です。\nB\tはい。\n' > "$dwork/dialogue/001.tsv"
 printf 'A\tつぎの節です。\n' > "$dwork/dialogue/002.tsv"
 reset_log
-out=$(dlg -m dialogue -p proj 2>/dev/null)
+out=$(dlg -m dialogue -e chirp -p proj 2>/dev/null)
 code=$?
 assert_eq "台本がそろえば対話の音声の本を作って 0 で終わる" 0 "$code"
 assert_eq "対話の音声の本は <PDF の名前>.dialogue.m4b にする" yes "$([ -s "$tmp_root/dlg/book.dialogue.m4b" ] && echo yes || echo no)"
@@ -471,38 +517,104 @@ title=1.2 つぎの節" "$(grep '^title=1' "$meta")"
 assert_eq "書名に対話の形と付ける" "title=本の題（対話）" "$(sed -n 2p "$meta")"
 
 reset_log
-PDF_AUDIO_PROJECT=proj dlg -m dialogue >/dev/null 2>&1
+PDF_AUDIO_PROJECT=proj dlg -m dialogue -e chirp >/dev/null 2>&1
 assert_eq "課金先は環境変数 PDF_AUDIO_PROJECT でも渡せる" 0 "$?"
 assert_eq "台本が前の回と同じ節は作り直さない" 0 "$(curl_calls)"
 
 printf 'A\tつぎの節を直しました。\n' > "$dwork/dialogue/002.tsv"
 reset_log
-dlg -m dialogue -p proj >/dev/null 2>&1
+dlg -m dialogue -e chirp -p proj >/dev/null 2>&1
 assert_eq "台本を直した節だけ作り直す" 1 "$(curl_calls)"
 
 reset_log
-dlg -m dialogue -p proj -B ja-JP-Chirp3-HD-Aoede >/dev/null 2>&1
+dlg -m dialogue -e chirp -p proj -B ja-JP-Chirp3-HD-Aoede >/dev/null 2>&1
 assert_eq "声を変えたら作り直す" 3 "$(curl_calls)"
 assert_eq "-B で聞き手役の声を変えられる" yes "$(grep -q 'ja-JP-Chirp3-HD-Aoede' "$log"/req.* && echo yes || echo no)"
 
 printf '# この節は飛ばす\n' > "$dwork/dialogue/002.tsv"
-done_msg=$(dlg -m dialogue -p proj -B ja-JP-Chirp3-HD-Aoede 2>/dev/null)
+done_msg=$(dlg -m dialogue -e chirp -p proj -B ja-JP-Chirp3-HD-Aoede 2>/dev/null)
 assert_eq "完了の文面の章の数に、飛ばした節を数えない" yes "$(printf '%s' "$done_msg" | grep -q '（1 章）' && echo yes || echo no)"
 assert_eq "発言のない台本の節は章にしない" "title=1.1 はじめの節" "$(grep '^title=1' "$meta")"
 
-assert_eq "-c なら対話のその節だけを作って音声のパスを出す" "$dwork/dialogue-audio/001.m4a" "$(dlg -m dialogue -p proj -c 1 2>/dev/null)"
+assert_eq "-c なら対話のその節だけを作って音声のパスを出す" "$dwork/dialogue-audio/001.m4a" "$(dlg -m dialogue -e chirp -p proj -c 1 2>/dev/null)"
 
 printf 'A\t失敗させる節です。\n' > "$dwork/dialogue/001.tsv"
-msg=$(FAKE_CURL_STATUS=403 dlg -m dialogue -p proj -c 1 2>&1 >/dev/null)
+msg=$(FAKE_CURL_STATUS=403 dlg -m dialogue -e chirp -p proj -c 1 2>&1 >/dev/null)
 code=$?
 assert_eq "音声化に失敗したら 1 で止まる" 1 "$code"
 assert_eq "音声化に失敗したら応答の誤りを出す" yes "$(printf '%s' "$msg" | grep -q '課金が無効です' && echo yes || echo no)"
-msg=$(FAKE_CURL_STATUS=400 dlg -m dialogue -p proj -c 1 2>&1 >/dev/null)
+msg=$(FAKE_CURL_STATUS=400 dlg -m dialogue -e chirp -p proj -c 1 2>&1 >/dev/null)
 assert_eq "文が長すぎて断られたら、何番目の発言かと直し方を出す" yes \
   "$(printf '%s' "$msg" | grep -q '1番目の発言.*「。」で短く分けて' && echo yes || echo no)"
 reset_log
-dlg -m dialogue -p proj -c 1 >/dev/null 2>&1
+dlg -m dialogue -e chirp -p proj -c 1 >/dev/null 2>&1
 assert_eq "音声化に失敗した節は、次の回に作り直す" 1 "$(curl_calls)"
+
+# -- 対話の形の Gemini の音声（既定のエンジン） ----------------------------------
+gpdf="$tmp_root/gem/book.pdf"
+gwork="$tmp_root/gem/book.audio"
+mkdir -p "$tmp_root/gem/book.audio/dialogue"
+: > "$gpdf"
+gdlg() {
+  PATH="$dlgbin:$PATH" "$skill/pdf-audio.sh" -w "$gwork" -m dialogue -p proj "$@" "$gpdf"
+}
+long_said=$(printf '%.0sい' $(seq 120))
+printf 'A\tはじめの節です。%s。\nB\tへえ、[laughs] なるほど。\n' "$long_said" > "$gwork/dialogue/001.tsv"
+printf 'A\tつぎの節です。\n' > "$gwork/dialogue/002.tsv"
+reset_log
+gdlg >/dev/null 2>&1
+assert_eq "既定のエンジンは Gemini で、100字を超える文の台本も通す" 0 "$?"
+assert_eq "Gemini は節の発言をまとめて1回で頼む" 2 "$(curl_calls)"
+assert_eq "Gemini の既定のモデルは gemini-3.1-flash-tts-preview" yes \
+  "$(grep -q '"modelName":"gemini-3.1-flash-tts-preview"' "$log"/req.* && echo yes || echo no)"
+assert_eq "Gemini の既定の声は A が Charon、B が Kore" yes \
+  "$(grep -q '"speakerAlias":"Host","speakerId":"Charon"' "$log"/req.* && grep -q '"speakerAlias":"Guest","speakerId":"Kore"' "$log"/req.* && echo yes || echo no)"
+assert_eq "既定の話し方の指示（スキルの dialogue-prompt.txt）を送る" yes \
+  "$(grep -q 'ポッドキャスト' "$log"/req.* && echo yes || echo no)"
+gmeta="$gwork/dialogue-audio"
+assert_eq "節ごとの字数と音声の秒数を usage.tsv に書く" "1.1 はじめの節	$((8 + 120 + 1 + 17))	1.5
+1.2 つぎの節	7	1.5" "$(cat "$gmeta/usage.tsv")"
+
+reset_log
+gdlg >/dev/null 2>&1
+assert_eq "Gemini でも台本が前の回と同じ節は作り直さない" 0 "$(curl_calls)"
+reset_log
+out=$(gdlg 2>&1 >/dev/null)
+assert_eq "作らなかった節も含めて、1冊の使用量（字数と音声の長さ）を出す" yes \
+  "$(printf '%s' "$out" | grep -q '使用量: 発言 153 字、音声 3 秒' && echo yes || echo no)"
+
+reset_log
+gdlg -M gemini-other-tts >/dev/null 2>&1
+assert_eq "-M でモデルを変えると作り直す" 2 "$(curl_calls)"
+assert_eq "-M のモデルで頼む" yes "$(grep -q '"modelName":"gemini-other-tts"' "$log"/req.* && echo yes || echo no)"
+
+printf '落ち着いた講義のように話す。\n' > "$gwork/dialogue-prompt.txt"
+reset_log
+gdlg -M gemini-other-tts >/dev/null 2>&1
+assert_eq "作業ディレクトリの dialogue-prompt.txt を変えると作り直す" 2 "$(curl_calls)"
+assert_eq "作業ディレクトリの dialogue-prompt.txt があれば、その指示を送る" yes \
+  "$(grep -q '落ち着いた講義' "$log"/req.* && echo yes || echo no)"
+printf '早口で話す。\n' > "$tmp_root/gem/p.txt"
+reset_log
+gdlg -M gemini-other-tts -P "$tmp_root/gem/p.txt" >/dev/null 2>&1
+assert_eq "-P の指示のファイルを使う" yes "$(grep -q '早口で話す' "$log"/req.* && echo yes || echo no)"
+gdlg -P "$tmp_root/gem/none.txt" >/dev/null 2>&1
+assert_eq "-P のファイルがなければ 2 で止まる" 2 "$?"
+
+reset_log
+gdlg -e chirp -c 2 >/dev/null 2>&1
+assert_eq "-e chirp なら1発言ずつ頼む" 1 "$(curl_calls)"
+assert_eq "-e chirp の既定の声は Chirp 3 HD の Charon と Kore" yes \
+  "$(grep -q 'ja-JP-Chirp3-HD-Kore\|ja-JP-Chirp3-HD-Charon' "$log"/req.* && echo yes || echo no)"
+gdlg -e chirp -c 1 >/dev/null 2>&1
+assert_eq "-e chirp なら100字を超える文の台本は 1 で止まる" 1 "$?"
+gdlg -e x >/dev/null 2>&1
+assert_eq "-e に知らないエンジンを渡せば 2 で止まる" 2 "$?"
+
+msg=$(FAKE_CURL_STATUS=403 gdlg -f -c 1 2>&1 >/dev/null)
+assert_eq "Gemini で失敗したら何番目のまとまりかを出す" yes \
+  "$(printf '%s' "$msg" | grep -q '1番目のまとまり' && echo yes || echo no)"
+
 
 if [ "$failures" -ne 0 ]; then
   echo "$failures failed"

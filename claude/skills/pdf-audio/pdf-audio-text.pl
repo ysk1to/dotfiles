@@ -9,8 +9,13 @@
 #   pdf-audio-text.pl join                                  < 章の本文         行の途中の改行をつなぐ
 #   pdf-audio-text.pl dict [辞書]...                         < 文字             「表記<TAB>読み」の辞書で置き換える
 #   pdf-audio-text.pl ffmeta <書名> <著者>                  < 「題<TAB>ミリ秒」 ffmpeg の章の印（FFMETADATA）を出す
-#   pdf-audio-text.pl script [辞書]...                       < 対話の台本       台本（「話し手<TAB>発言」）を確かめ、発言に辞書を当てて出す
+#   pdf-audio-text.pl script [--no-sentence-check] [辞書]... < 対話の台本   台本（「話し手<TAB>発言」）を確かめ、発言に辞書を当てて出す。
+#                                                         --no-sentence-check なら1文の長さを確かめない（Gemini は長い文を断らない）
+#   pdf-audio-text.pl chars                                 < script の出力   発言の字数を合わせて出す
 #   pdf-audio-text.pl tts-requests <出力先> <A の声> <B の声>  < script の出力   発言ごとの text:synthesize のリクエスト（0001.json …）を書き、件数を出す
+#   pdf-audio-text.pl gemini-requests <出力先> <モデル> <A の声> <B の声> <話し方の指示のファイル>  < script の出力
+#                                                         Gemini の2人の会話の text:synthesize のリクエスト（0001.json …）を、発言の切れ目で
+#                                                         約3,600 バイトずつに分けて書き、件数を出す
 #   pdf-audio-text.pl tts-audio <出力の .wav>               < text:synthesize の応答   音声（audioContent）を戻して書く
 #   pdf-audio-text.pl concat-list <件数> <間の無音>                             発言（0001.wav …）の間に無音をはさんだ ffmpeg の concat の一覧を出す
 # しおりは「ページ<TAB>段<TAB>題」の行（outline.swift が出す）。改ページは pdftotext が出す \f。
@@ -26,6 +31,8 @@ use POSIX ();
 
 my $CODE_MARK = '（コードは省略）';
 my $MAX_SENTENCE = 100;    # 対話の台本の1文の字数の上限
+my $GEMINI_MAX_TEXT   = 3600;    # Gemini の1回のリクエストの発言の文字の上限（バイト）。API の上限 4,000 バイトより少し小さくする
+my $GEMINI_MAX_PROMPT = 4000;    # Gemini の話し方の指示の上限（バイト）
 
 my $cmd = shift @ARGV // '';
 if    ($cmd eq 'has-text') { exit(has_text(slurp()) ? 0 : 1) }
@@ -37,10 +44,12 @@ elsif ($cmd eq 'dict')     { print apply_dict(slurp(), @ARGV) }
 elsif ($cmd eq 'ffmeta')   { print ffmeta(slurp(), @ARGV) }
 elsif ($cmd eq 'script')   { print dialogue_script(slurp(), @ARGV) }
 elsif ($cmd eq 'tts-requests') { print tts_requests(slurp(), @ARGV), "\n" }
+elsif ($cmd eq 'gemini-requests') { print gemini_requests(slurp(), @ARGV), "\n" }
+elsif ($cmd eq 'chars')        { print chars(slurp()), "\n" }
 elsif ($cmd eq 'tts-audio')    { tts_audio(@ARGV) }
 elsif ($cmd eq 'concat-list')  { print concat_list(@ARGV) }
 else {
-    print STDERR "使い方: pdf-audio-text.pl has-text|crop|clean|split|join|dict|ffmeta|script|tts-requests|tts-audio|concat-list ...\n";
+    print STDERR "使い方: pdf-audio-text.pl has-text|crop|clean|split|join|dict|ffmeta|script|chars|tts-requests|gemini-requests|tts-audio|concat-list ...\n";
     exit 2;
 }
 
@@ -415,6 +424,11 @@ sub ffmeta {
 
 sub dialogue_script {
     my ($s, @dicts) = @_;
+    my $check = 1;
+    if (@dicts && $dicts[0] eq '--no-sentence-check') {
+        shift @dicts;
+        $check = 0;
+    }
     my $out = '';
     my $n   = 0;
     for my $line (split /\n/, $s) {
@@ -427,7 +441,7 @@ sub dialogue_script {
         $said =~ s/^\s+//;
         fail("台本の${n}行目: 発言が空です\n") if $said eq '';
         # Chirp 3 HD は長い文を断る（上限は読みの長さで決まり、数字が多いと短い文でも断られる）。明らかに長い文はここで止める
-        for my $sentence (split /(?<=[。．！？!?])/, $said) {
+        for my $sentence ($check ? split(/(?<=[。．！？!?])/, $said) : ()) {
             fail("台本の${n}行目: 文が長すぎます（" . length($sentence) . "字）。「。」で${MAX_SENTENCE}字までの文に分けてください: $sentence\n")
                 if length($sentence) > $MAX_SENTENCE;
         }
@@ -462,6 +476,76 @@ sub tts_requests {
         close $fh;
     }
     return $count;
+}
+
+# Gemini の音声モデルに、2人の会話をまとめて頼む。1回の上限（発言の文字 4,000 バイト、出力 約655秒）に収まるよう、
+# 発言の切れ目で約3,600 バイトずつに分ける。3,600 バイトでおよそ190秒の音声になる
+sub gemini_requests {
+    my ($s, $outdir, $model, $voice_a, $voice_b, $prompt_file) = @_;
+    fail("使い方: gemini-requests <出力先> <モデル> <A の声> <B の声> <話し方の指示のファイル>\n") unless defined $prompt_file;
+    ($model, $voice_a, $voice_b) = map { decode('UTF-8', $_) } ($model, $voice_a, $voice_b);
+    open my $pf, '<:encoding(UTF-8)', $prompt_file or fail("話し方の指示のファイルを開けません: $prompt_file\n");
+    my $prompt = do { local $/; <$pf> } // '';
+    close $pf;
+    $prompt =~ s/^\s+|\s+$//g;
+    fail("話し方の指示が長すぎます（" . bytes_of($prompt) . " バイト。${GEMINI_MAX_PROMPT} バイトまで）: $prompt_file\n")
+        if bytes_of($prompt) > $GEMINI_MAX_PROMPT;
+
+    my %alias = (A => 'Host', B => 'Guest');
+    my (@chunks, $size);
+    my $nth = 0;
+    for my $line (split /\n/, $s) {
+        my ($who, $said) = split /\t/, $line, 2;
+        next unless defined $said && $alias{$who};
+        $nth++;
+        my $b = bytes_of($said);
+        fail("${nth}番目の発言が長すぎます（${b} バイト。${GEMINI_MAX_TEXT} バイトまで）。B の相づちをはさんで分けてください\n")
+            if $b > $GEMINI_MAX_TEXT;
+        if (!@chunks || $size + $b > $GEMINI_MAX_TEXT) {
+            push @chunks, [];
+            $size = 0;
+        }
+        push @{ $chunks[-1] }, { speaker => $alias{$who}, text => $said };
+        $size += $b;
+    }
+
+    mkdir $outdir unless -d $outdir;
+    my $json = JSON::PP->new->utf8->canonical;
+    my $count = 0;
+    for my $turns (@chunks) {
+        my $req = {
+            input => { prompt => $prompt, multiSpeakerMarkup => { turns => $turns } },
+            voice => {
+                languageCode            => 'ja-JP',
+                modelName               => $model,
+                multiSpeakerVoiceConfig => {
+                    speakerVoiceConfigs => [
+                        { speakerAlias => 'Host',  speakerId => $voice_a },
+                        { speakerAlias => 'Guest', speakerId => $voice_b },
+                    ],
+                },
+            },
+            audioConfig => { audioEncoding => 'LINEAR16', sampleRateHertz => 24000 },
+        };
+        my $f = sprintf '%s/%04d.json', $outdir, ++$count;
+        open my $fh, '>:raw', $f or fail("書けません: $f\n");
+        print $fh $json->encode($req);
+        close $fh;
+    }
+    return $count;
+}
+
+sub bytes_of { return length Encode::encode('UTF-8', $_[0]) }
+
+# 発言の字数の合計（使用量の見積もりに使う）
+sub chars {
+    my ($s) = @_;
+    my $n = 0;
+    for my $line (split /\n/, $s) {
+        my ($who, $said) = split /\t/, $line, 2;
+        $n += length $said if defined $said && $who =~ /^[AB]$/;
+    }
+    return $n;
 }
 
 sub tts_audio {

@@ -23,7 +23,7 @@ macOS用の設定ファイル管理リポジトリ
   - `skills/` - 全プロジェクト共通のスキル（スキルごとに`~/.claude/skills/`へシンボリックリンク。`~/.claude/skills/synced`はClaudeが管理するので触らない）
     - `kindle-capture/` - Kindleの本を1ページずつ撮影してPDFにする（撮影スクリプト本体も含む）
     - `book-summary/` - 書籍PDFを章ごとに要約する
-    - `pdf-audio/` - 文字の入ったPDFを、iPhoneのブックで聞ける章の印つきの音声の本（`.m4b`）にする（`say`で読み上げ、`ffmpeg`でまとめるスクリプトも含む）
+    - `pdf-audio/` - 文字の入ったPDFを、iPhoneのブックで聞ける章の印つきの音声の本（`.m4b`）にする。本文をそのまま`say`で読む朗読の形と、Claudeが書いた2人の対話の台本をGeminiの音声で会話にする対話の形がある（音声にして`ffmpeg`でまとめるスクリプトも含む）
     - 自動開発の役割のスキル（engineer・planner・auditor・reviewer・evaluator・researcher・tutor・recruiter）は、非公開の別のリポジトリ（`ysk1to/claude-auto-dev`）の`skills/`にある
     - `llm-eval/` - 新しいLLMが出たときに、いまLLMに任せている用途をそのモデルに替えられるかを、毎回同じ手順で確かめる。用途ごとに各リポジトリの採点のコマンドで新旧を採点し、Notionの「LLMの検証」のページ（URLはGit管理外の`~/.claude/notion-hub.local.md`）の合格の線で判定して記録し、替える用途には切り替えのIssueを作る。点数で測れない用途は、過去のPRを新旧で並べて本人が決める。Tutorの仕入れの回は、新しいオープンなモデルを見つけたら検証の対象になりうると一言添える
   - ほかの人が公開しているスキルは中身をリポジトリに入れず、`Makefile`の`EXTERNAL_SKILLS`にコミットを書いて`make deploy-claude`で取得する
