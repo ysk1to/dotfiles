@@ -8,14 +8,21 @@
 #   pdf-audio-text.pl join                                  < 章の本文         行の途中の改行をつなぐ
 #   pdf-audio-text.pl dict [辞書]...                         < 文字             「表記<TAB>読み」の辞書で置き換える
 #   pdf-audio-text.pl ffmeta <書名> <著者>                  < 「題<TAB>ミリ秒」 ffmpeg の章の印（FFMETADATA）を出す
+#   pdf-audio-text.pl script [辞書]...                       < 対話の台本       台本（「話し手<TAB>発言」）を確かめ、発言に辞書を当てて出す
+#   pdf-audio-text.pl tts-requests <出力先> <A の声> <B の声>  < script の出力   発言ごとの text:synthesize のリクエスト（0001.json …）を書き、件数を出す
+#   pdf-audio-text.pl tts-audio <出力の .wav>               < text:synthesize の応答   音声（audioContent）を戻して書く
+#   pdf-audio-text.pl concat-list <件数> <間の無音>                             発言（0001.wav …）の間に無音をはさんだ ffmpeg の concat の一覧を出す
 # しおりは「ページ<TAB>段<TAB>題」の行（outline.swift が出す）。改ページは pdftotext が出す \f。
 use strict;
 use warnings;
 use utf8;
 use open qw(:std :encoding(UTF-8));
 use Encode qw(decode);
+use JSON::PP ();
+use MIME::Base64 qw(decode_base64);
 
 my $CODE_MARK = '（コードは省略）';
+my $MAX_SENTENCE = 100;    # 対話の台本の1文の字数の上限
 
 my $cmd = shift @ARGV // '';
 if    ($cmd eq 'has-text') { exit(has_text(slurp()) ? 0 : 1) }
@@ -24,8 +31,12 @@ elsif ($cmd eq 'split')    { split_chapters(@ARGV) }
 elsif ($cmd eq 'join')     { print join_lines(slurp()) }
 elsif ($cmd eq 'dict')     { print apply_dict(slurp(), @ARGV) }
 elsif ($cmd eq 'ffmeta')   { print ffmeta(slurp(), @ARGV) }
+elsif ($cmd eq 'script')   { print dialogue_script(slurp(), @ARGV) }
+elsif ($cmd eq 'tts-requests') { print tts_requests(slurp(), @ARGV), "\n" }
+elsif ($cmd eq 'tts-audio')    { tts_audio(@ARGV) }
+elsif ($cmd eq 'concat-list')  { print concat_list(@ARGV) }
 else {
-    print STDERR "使い方: pdf-audio-text.pl has-text|clean|split|join|dict|ffmeta ...\n";
+    print STDERR "使い方: pdf-audio-text.pl has-text|clean|split|join|dict|ffmeta|script|tts-requests|tts-audio|concat-list ...\n";
     exit 2;
 }
 
@@ -329,4 +340,88 @@ sub ffmeta {
         $start = $end;
     }
     return $out;
+}
+
+# --- 対話 ----------------------------------------------------------------
+# 台本は「話し手<TAB>発言」の行。話し手は A（解説役）か B（聞き手役）。空行と # で始まる行は読まない
+
+sub dialogue_script {
+    my ($s, @dicts) = @_;
+    my $out = '';
+    my $n   = 0;
+    for my $line (split /\n/, $s) {
+        $n++;
+        $line =~ s/\s+$//;
+        next if $line =~ /^\s*(#|$)/;
+        my ($who, $said) = split /\t/, $line, 2;
+        fail("台本の${n}行目: 話し手は A か B にしてください: $line\n") unless $who =~ /^[AB]$/;
+        $said = '' unless defined $said;
+        $said =~ s/^\s+//;
+        fail("台本の${n}行目: 発言が空です\n") if $said eq '';
+        # Chirp 3 HD は長い文を断る（上限は読みの長さで決まり、数字が多いと短い文でも断られる）。明らかに長い文はここで止める
+        for my $sentence (split /(?<=[。．！？!?])/, $said) {
+            fail("台本の${n}行目: 文が長すぎます（" . length($sentence) . "字）。「。」で${MAX_SENTENCE}字までの文に分けてください: $sentence\n")
+                if length($sentence) > $MAX_SENTENCE;
+        }
+        $said =~ s/\t/ /g;
+        $out .= "$who\t" . apply_dict($said, @dicts) . "\n";
+    }
+    return $out;
+}
+
+sub tts_requests {
+    my ($s, $outdir, $voice_a, $voice_b) = @_;
+    fail("使い方: tts-requests <出力先> <A の声> <B の声>\n") unless defined $voice_b;
+    ($voice_a, $voice_b) = map { decode("UTF-8", $_) } ($voice_a, $voice_b);    # 出力先はバイト列のまま開く
+    my %voice = (A => $voice_a, B => $voice_b);
+    mkdir $outdir unless -d $outdir;
+    my $json = JSON::PP->new->utf8->canonical;
+    my $count = 0;
+    for my $line (split /\n/, $s) {
+        my ($who, $said) = split /\t/, $line, 2;
+        next unless defined $said && $voice{$who};
+        # 声の名前の頭（ja-JP-Chirp3-HD-Charon の ja-JP）が言語
+        my ($lang) = $voice{$who} =~ /^([a-z]{2,3}-[A-Z]{2})-/;
+        fail("声の名前から言語を取れません: $voice{$who}\n") unless $lang;
+        my $req = {
+            input       => { text => $said },
+            voice       => { languageCode => $lang, name => $voice{$who} },
+            audioConfig => { audioEncoding => 'LINEAR16', sampleRateHertz => 24000 },
+        };
+        my $f = sprintf '%s/%04d.json', $outdir, ++$count;
+        open my $fh, '>:raw', $f or fail("書けません: $f\n");
+        print $fh $json->encode($req);
+        close $fh;
+    }
+    return $count;
+}
+
+sub tts_audio {
+    my ($out) = @_;
+    fail("使い方: tts-audio <出力の .wav>\n") unless defined $out;
+    binmode STDIN, ':raw';
+    local $/;
+    my $raw = <STDIN> // '';
+    my $res = eval { JSON::PP->new->utf8->decode($raw) };
+    my $audio = ref $res eq 'HASH' ? $res->{audioContent} : undef;
+    unless (defined $audio && $audio ne '') {
+        my $why = ref $res eq 'HASH' && ref $res->{error} eq 'HASH' ? ($res->{error}{message} // '') : substr($raw, 0, 300);
+        fail("音声化の応答に音声がありません: $why\n");
+    }
+    open my $fh, '>:raw', $out or fail("書けません: $out\n");
+    print $fh decode_base64($audio);
+    close $fh;
+}
+
+sub concat_list {
+    my ($count, $gap) = @_;
+    fail("使い方: concat-list <件数> <間の無音>\n") unless defined $gap && $count =~ /^\d+$/;
+    $gap = decode('UTF-8', $gap);
+    return join '', map { ($_ > 1 ? "file '$gap'\n" : '') . sprintf("file '%04d.wav'\n", $_) } 1 .. $count;
+}
+
+# 誤りを出して 1 で終える（die は 255 で終わるため）
+sub fail {
+    print STDERR @_;
+    exit 1;
 }

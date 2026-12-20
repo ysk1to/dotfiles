@@ -1,7 +1,12 @@
 #!/bin/bash
 # 文字の入った PDF を、章の印つきの音声の本（.m4b）にする。iPhone のブックで聞ける。
+# 形は2つ。朗読（read）は本文を say で読み上げる。対話（dialogue）は、Claude が節ごとに書いた2人の対話の台本
+# （作業ディレクトリの dialogue/NNN.tsv。「話し手<TAB>発言」、話し手は A＝解説役・B＝聞き手役）を、
+# Google Cloud Text-to-Speech で1発言ずつ音声にしてつなぐ。
 # 使い方: pdf-audio.sh [オプション] <PDF>
-#   -o パス     出力する .m4b（既定: PDF と同じ場所の <PDF の名前>.m4b）
+#   -m 形       read（朗読。既定）か dialogue（対話）
+#   -n          文字の取り出しと章分けまでして、chapters.tsv のパスを出して終わる（対話の台本を書く前に使う）
+#   -o パス     出力する .m4b（既定: PDF と同じ場所の <PDF の名前>.m4b。対話は <PDF の名前>.dialogue.m4b）
 #   -w パス     作業ディレクトリ（既定: PDF と同じ場所の <PDF の名前>.audio）
 #   -d 辞書     読みの辞書（「表記<TAB>読み」）。何度でも指定でき、指定すると既定の辞書（スキルの dict.tsv）は使わない。
 #               作業ディレクトリに dict.tsv があれば、最後に足して使う（本ごとの辞書）
@@ -10,15 +15,47 @@
 #   -x 正規表現 飛ばすしおりの見出し（既定: 表紙・目次。空にすると飛ばさない）
 #   -v 声       say の声（既定: Kyoko）
 #   -r 速さ     say の速さ（1分あたりの語数。既定: say の既定）
+#   -A 声       対話の解説役（A）の声（既定: ja-JP-Chirp3-HD-Charon）
+#   -B 声       対話の聞き手役（B）の声（既定: ja-JP-Chirp3-HD-Kore）
+#   -p ID       対話の音声化の課金先の Google Cloud のプロジェクト（既定: 環境変数 PDF_AUDIO_PROJECT）。
+#               認証は gcloud auth print-access-token のトークンを使う
+#   -j 数       対話の音声化で同時に送るリクエストの数（既定: 4）
 #   -t 書名     書名（既定: PDF の Title、なければファイル名）
 #   -a 著者     著者（既定: PDF の Author）
 #   -f          途中の結果を使わず、初めから作り直す
 # 途中の結果（text.txt・clean.txt・chapters/・read/・audio/）は作業ディレクトリに残す。
 # 音声は、読み上げる文字（read/NNN.txt）が前の回と同じ章だけ作り直さない。辞書を足したら、もう一度実行すれば変わった章だけ作り直す。
-# 終了コード: 0 完了 / 1 失敗 / 2 使い方の誤り / 3 文字が取れない PDF
+# 対話の音声は dialogue-audio/ に置き、台本（辞書を当てたあと）と声が前の回と同じ節は作り直さない。発言のない台本の節は章にしない。
+# 終了コード: 0 完了 / 1 失敗 / 2 使い方の誤り / 3 文字が取れない PDF / 4 対話の台本がない節がある
 
 dir=$(cd "$(dirname "$0")" && pwd)
 text() { perl "$dir/pdf-audio-text.pl" "$@"; }
+
+tts_url="https://texttospeech.googleapis.com/v1/text:synthesize"
+
+# 対話の1発言を音声にする。<リクエストの .json>。同じ名前の .wav を書く。
+# xargs から同時に呼ぶので、このスクリプトの隠しの使い方（__tts）にしてある。トークンと課金先は環境変数で受け取る
+tts_call() {
+  local req=$1 resp="${1%.json}.res" status
+  status=$(curl -sS --retry 3 -X POST \
+    -H "Authorization: Bearer $PDF_AUDIO_TOKEN" \
+    -H "x-goog-user-project: $PDF_AUDIO_PROJECT" \
+    -H "Content-Type: application/json; charset=utf-8" \
+    --data-binary "@$req" -o "$resp" -w '%{http_code}' "$tts_url") || { echo "curl に失敗しました: $req" >&2; return 1; }
+  if ! text tts-audio "${req%.json}.wav" < "$resp"; then
+    local nth
+    nth=$(basename "$req" .json | sed 's/^0*//')
+    echo "（HTTP $status: ${nth}番目の発言）" >&2
+    if grep -q 'too long' "$resp"; then
+      echo "${nth}番目の発言の文が長すぎます。台本のその発言を「。」で短く分けてください（1文60字ほどまで。数字の多い文はもっと短く）" >&2
+    fi
+    return 1
+  fi
+}
+if [ "${1:-}" = "__tts" ]; then
+  tts_call "$2"
+  exit
+fi
 
 usage() {
   sed -n '2,/^# 終了コード/p' "$0" | sed 's/^# \{0,1\}//' >&2
@@ -26,9 +63,16 @@ usage() {
 }
 
 out="" work="" chapter="" level=2 skip="^(表紙|目次|Contents|Table of Contents)$" voice="Kyoko" rate="" title="" author="" force=0
+mode=read prepare=0 voice_a="ja-JP-Chirp3-HD-Charon" voice_b="ja-JP-Chirp3-HD-Kore" project="${PDF_AUDIO_PROJECT:-}" jobs=4
 dicts=()
-while getopts "o:w:d:c:l:x:v:r:t:a:fh" opt; do
+while getopts "m:no:w:d:c:l:x:v:r:A:B:p:j:t:a:fh" opt; do
   case "$opt" in
+    m) mode="$OPTARG" ;;
+    n) prepare=1 ;;
+    A) voice_a="$OPTARG" ;;
+    B) voice_b="$OPTARG" ;;
+    p) project="$OPTARG" ;;
+    j) jobs="$OPTARG" ;;
     o) out="$OPTARG" ;;
     w) work="$OPTARG" ;;
     d) dicts+=("$OPTARG") ;;
@@ -49,6 +93,15 @@ pdf="$1"
 [ -f "$pdf" ] || { echo "PDF がありません: $pdf" >&2; exit 1; }
 [[ "$level" =~ ^[1-9][0-9]*$ ]] || { echo "-l には1以上の数を指定してください" >&2; exit 2; }
 [ -z "$chapter" ] || [[ "$chapter" =~ ^[1-9][0-9]*$ ]] || { echo "-c には1以上の数を指定してください" >&2; exit 2; }
+[[ "$jobs" =~ ^[1-9][0-9]*$ ]] || { echo "-j には1以上の数を指定してください" >&2; exit 2; }
+case "$mode" in
+  read | dialogue) ;;
+  *) echo "-m には read か dialogue を指定してください" >&2; exit 2 ;;
+esac
+if [ "$mode" = dialogue ] && [ "$prepare" -eq 0 ] && [ -z "$project" ]; then
+  echo "対話の音声化の課金先の Google Cloud のプロジェクトを、-p か環境変数 PDF_AUDIO_PROJECT で渡してください" >&2
+  exit 2
+fi
 
 need() {
   command -v "$1" >/dev/null || { echo "$1 がありません（$2）" >&2; exit 1; }
@@ -57,7 +110,11 @@ need pdftotext "brew install poppler"
 
 base="${pdf%.*}"
 work="${work:-$base.audio}"
-out="${out:-$base.m4b}"
+if [ "$mode" = dialogue ]; then
+  out="${out:-$base.dialogue.m4b}"
+else
+  out="${out:-$base.m4b}"
+fi
 mkdir -p "$work" || exit 1
 [ ${#dicts[@]} -gt 0 ] || dicts=("$dir/dict.tsv")
 [ -f "$work/dict.tsv" ] && dicts+=("$work/dict.tsv")
@@ -76,10 +133,17 @@ if ! text has-text < "$work/text.txt"; then
   exit 3
 fi
 
-need ffmpeg "brew install ffmpeg"
-need ffprobe "brew install ffmpeg"
-need say "macOS の標準のコマンド"
 need swift "Xcode の Command Line Tools"
+if [ "$prepare" -eq 0 ]; then
+  need ffmpeg "brew install ffmpeg"
+  need ffprobe "brew install ffmpeg"
+  if [ "$mode" = dialogue ]; then
+    need gcloud "brew install --cask gcloud-cli"
+    need curl "macOS の標準のコマンド"
+  else
+    need say "macOS の標準のコマンド"
+  fi
+fi
 
 info() {
   command -v pdfinfo >/dev/null || return
@@ -98,16 +162,55 @@ fi
 # 3. 整形と章分け（速いので毎回やり直す）
 text clean < "$work/text.txt" > "$work/clean.txt" || exit 1
 text split "$work/outline.tsv" "$work/chapters" "$level" "$title" "$skip" < "$work/clean.txt" > "$work/chapters.tsv" || exit 1
+if [ "$prepare" -eq 1 ]; then
+  echo "$work/chapters.tsv"
+  exit 0
+fi
+if [ -n "$chapter" ]; then
+  n=$(printf '%03d' "$chapter")
+  [ -f "$work/chapters/$n.txt" ] || { echo "章 $chapter はありません（$(wc -l < "$work/chapters.tsv" | tr -d ' ') 章）" >&2; exit 1; }
+fi
 
-# 4. 章ごとに、題と本文をつなぎ、読みの辞書で置き換える
-rm -rf "$work/read"
-mkdir -p "$work/read" "$work/audio"
-while IFS=$'\t' read -r n _; do
-  {
-    head -n 1 "$work/chapters/$n.txt" | sed 's/$/。/'
-    tail -n +2 "$work/chapters/$n.txt" | text join
-  } | text dict "${dicts[@]}" > "$work/read/$n.txt" || exit 1
-done < "$work/chapters.tsv"
+# 4. 章ごとに、読む文字を作る
+if [ "$mode" = read ]; then
+  # 朗読: 題と本文をつなぎ、読みの辞書で置き換える
+  adir="$work/audio" meta_dir="$work" rel="audio/"
+  rm -rf "$work/read"
+  mkdir -p "$work/read" "$adir"
+  while IFS=$'\t' read -r n _; do
+    {
+      head -n 1 "$work/chapters/$n.txt" | sed 's/$/。/'
+      tail -n +2 "$work/chapters/$n.txt" | text join
+    } | text dict "${dicts[@]}" > "$work/read/$n.txt" || exit 1
+  done < "$work/chapters.tsv"
+else
+  # 対話: 台本を確かめ、発言に読みの辞書を当てる。先頭に声を書き、声を変えたら作り直すようにする
+  adir="$work/dialogue-audio" meta_dir="$work/dialogue-audio" rel=""
+  missing=()
+  while IFS=$'\t' read -r n _; do
+    [ -z "$chapter" ] || [ "$n" = "$(printf '%03d' "$chapter")" ] || continue
+    [ -f "$work/dialogue/$n.tsv" ] || missing+=("$work/dialogue/$n.tsv")
+  done < "$work/chapters.tsv"
+  if [ ${#missing[@]} -gt 0 ]; then
+    echo "対話の台本がない節があります（${#missing[@]} 節）:" >&2
+    printf '  %s\n' "${missing[@]}" >&2
+    exit 4
+  fi
+  rm -rf "$adir/speak"
+  mkdir -p "$adir/speak"
+  while IFS=$'\t' read -r n _; do
+    [ -f "$work/dialogue/$n.tsv" ] || continue
+    {
+      printf '# 声\tA=%s\tB=%s\n' "$voice_a" "$voice_b"
+      text script "${dicts[@]}" < "$work/dialogue/$n.tsv" || { echo "台本の誤り: $work/dialogue/$n.tsv" >&2; exit 1; }
+    } > "$adir/speak/$n.tsv" || exit 1
+  done < "$work/chapters.tsv"
+fi
+
+# 対話の台本の発言の数
+utterances() {
+  grep -c $'^[AB]\t' "$adir/speak/$1.tsv"
+}
 
 # 音声化はここだけで行う（エンジンを差し替えるときはこの関数を変える）。<読む文字のファイル> <出力の .m4a>
 synthesize() {
@@ -116,8 +219,43 @@ synthesize() {
   say "${args[@]}"
 }
 
-# 5. 章ごとの音声。読む文字が前の回と同じなら作り直さない
+# 対話の1節を音声にする。<番号> <出力の .m4a>。発言ごとに音声にし、短い無音をはさんでつなぐ
+synthesize_dialogue() {
+  local n=$1 m4a=$2 tmpd="$adir/.tmp-$1" count
+  rm -rf "$tmpd"
+  mkdir -p "$tmpd"
+  count=$(text tts-requests "$tmpd" "$voice_a" "$voice_b" < "$adir/speak/$n.tsv") || return 1
+  PDF_AUDIO_TOKEN=$(gcloud auth print-access-token) || { echo "gcloud の認証のトークンを取れません（gcloud auth login で入り直してください）" >&2; return 1; }
+  export PDF_AUDIO_TOKEN PDF_AUDIO_PROJECT="$project"
+  printf '%s\0' "$tmpd"/*.json | xargs -0 -n 1 -P "$jobs" "$0" __tts || return 1
+  ffmpeg -v error -y -f lavfi -i anullsrc=r=24000:cl=mono -t 0.35 -c:a pcm_s16le "$tmpd/gap.wav" < /dev/null || return 1
+  text concat-list "$count" gap.wav > "$tmpd/list.txt" || return 1
+  ffmpeg -v error -y -f concat -safe 0 -i "$tmpd/list.txt" -c:a aac -b:a 96k "$m4a" < /dev/null || return 1
+  rm -rf "$tmpd"
+}
+
+# 5. 章ごとの音声。読む文字（対話は台本と声）が前の回と同じなら作り直さない
 make_audio() {
+  if [ "$mode" = dialogue ]; then
+    make_dialogue_audio "$1"
+  else
+    make_read_audio "$1"
+  fi
+}
+
+make_dialogue_audio() {
+  local n=$1 tmp
+  if [ "$force" -eq 0 ] && [ -s "$adir/$n.m4a" ] && cmp -s "$adir/speak/$n.tsv" "$adir/$n.key"; then
+    return 0
+  fi
+  echo "対話を音声にしています: $n $(head -n 1 "$work/chapters/$n.txt")（$(utterances "$n") 発言）" >&2
+  tmp="$adir/.tmp-$n.m4a"
+  rm -f "$tmp"
+  synthesize_dialogue "$n" "$tmp" || { rm -f "$tmp"; echo "対話の音声化に失敗しました: $n" >&2; return 1; }
+  mv "$tmp" "$adir/$n.m4a" && cp "$adir/speak/$n.tsv" "$adir/$n.key"
+}
+
+make_read_audio() {
   local n=$1 tmp
   if [ "$force" -eq 0 ] && [ -s "$work/audio/$n.m4a" ] && cmp -s "$work/read/$n.txt" "$work/audio/$n.txt"; then
     return 0
@@ -129,31 +267,40 @@ make_audio() {
   mv "$tmp" "$work/audio/$n.m4a" && cp "$work/read/$n.txt" "$work/audio/$n.txt"
 }
 
+# 対話で発言のない台本の節は、音声を作らず章にしない
+has_audio() {
+  [ "$mode" = read ] || [ "$(utterances "$1")" -gt 0 ]
+}
+
 if [ -n "$chapter" ]; then
   n=$(printf '%03d' "$chapter")
-  [ -f "$work/read/$n.txt" ] || { echo "章 $chapter はありません（$(wc -l < "$work/chapters.tsv" | tr -d ' ') 章）" >&2; exit 1; }
+  has_audio "$n" || { echo "台本に発言がありません: $work/dialogue/$n.tsv" >&2; exit 1; }
   make_audio "$n" || exit 1
-  echo "$work/audio/$n.m4a"
+  echo "$adir/$n.m4a"
   exit 0
 fi
 
-: > "$work/durations.tsv"
-: > "$work/concat.txt"
+: > "$meta_dir/durations.tsv"
+: > "$meta_dir/concat.txt"
 while IFS=$'\t' read -r n t; do
+  has_audio "$n" || continue
   make_audio "$n" < /dev/null || exit 1
-  ms=$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$work/audio/$n.m4a" < /dev/null | awk '{printf "%d", $1 * 1000}')
-  printf '%s\t%s\n' "$t" "$ms" >> "$work/durations.tsv"
-  printf "file 'audio/%s.m4a'\n" "$n" >> "$work/concat.txt"
+  ms=$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$adir/$n.m4a" < /dev/null | awk '{printf "%d", $1 * 1000}')
+  printf '%s\t%s\n' "$t" "$ms" >> "$meta_dir/durations.tsv"
+  printf "file '%s%s.m4a'\n" "$rel" "$n" >> "$meta_dir/concat.txt"
 done < "$work/chapters.tsv"
+[ -s "$meta_dir/concat.txt" ] || { echo "音声にする節がありません" >&2; exit 1; }
 
 # 6. 1冊1ファイルの .m4b にまとめ、章の印と書名のタグを付ける
-text ffmeta "$title" "$author" < "$work/durations.tsv" > "$work/metadata.txt" || exit 1
-tmp_out="$work/.tmp-book.m4b"
-if ! ffmpeg -v error -y -f concat -safe 0 -i "$work/concat.txt" -i "$work/metadata.txt" \
+book_title="$title"
+[ "$mode" = read ] || book_title="${title}（対話）"
+text ffmeta "$book_title" "$author" < "$meta_dir/durations.tsv" > "$meta_dir/metadata.txt" || exit 1
+tmp_out="$meta_dir/.tmp-book.m4b"
+if ! ffmpeg -v error -y -f concat -safe 0 -i "$meta_dir/concat.txt" -i "$meta_dir/metadata.txt" \
   -map 0:a -map_metadata 1 -map_chapters 1 -c copy -f ipod "$tmp_out" < /dev/null; then
   rm -f "$tmp_out"
   echo "ffmpeg に失敗しました" >&2
   exit 1
 fi
 mv "$tmp_out" "$out" || exit 1
-echo "完了: ${out}（$(wc -l < "$work/chapters.tsv" | tr -d ' ') 章）"
+echo "完了: ${out}（$(wc -l < "$meta_dir/concat.txt" | tr -d ' ') 章）"

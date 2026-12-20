@@ -206,6 +206,59 @@ END=4000
 title=第2章\;設計" "$(printf '第1章\t1500\n第2章;設計\t2500\n' | text ffmeta '本の=題' '著者')"
 assert_eq "記号（= ; # \\）を逃がす" 'title=a\=b\;c\#d\\e' "$(printf 'x\t1\n' | text ffmeta 'a=b;c#d\e' '' | sed -n 2p)"
 
+# -- 対話の台本（script） -------------------------------------------------------
+assert_eq "台本の話し手と発言をそのまま出し、空行と # の行と行末の空白を除く" "A	こんにちは。
+B	よろしく。" "$(printf '# 1.1 節\nA\tこんにちは。  \r\n\nB\tよろしく。\n' | text script)"
+assert_eq "台本の発言だけに辞書を当てる" "A	ギットの話です。" \
+  "$(printf 'A\tGitの話です。\n' | text script "$skill/dict.tsv")"
+msg=$(printf 'A\tはい。\nC\tだれ？\n' | text script 2>&1 >/dev/null)
+code=$?
+assert_eq "話し手が A・B 以外なら 1 で止まる" 1 "$code"
+assert_eq "話し手の誤りは行の番号を出す" yes "$(printf '%s' "$msg" | grep -q '2行目' && echo yes || echo no)"
+printf 'A\t\n' | text script >/dev/null 2>&1
+assert_eq "発言が空の行なら 1 で止まる" 1 "$?"
+long_sentence=$(printf '%.0sあ' $(seq 101))
+msg=$(printf 'A\tはい。\nB\t短い文です。%s。\n' "$long_sentence" | text script 2>&1 >/dev/null)
+code=$?
+assert_eq "句点まで数えて100字を超える文がある台本は 1 で止まる" 1 "$code"
+assert_eq "長すぎる文は行の番号を出す" yes "$(printf '%s' "$msg" | grep -q '2行目' && echo yes || echo no)"
+ok_sentence=$(printf '%.0sあ' $(seq 99))
+assert_eq "句点まで数えて100字の文なら通す" 1 "$(printf 'A\t%s。%s。\n' "$ok_sentence" "$ok_sentence" | text script | wc -l | tr -d ' ')"
+assert_eq "発言のない台本は何も出さない（その節を飛ばす）" "" "$(printf '# 飛ばす\n\n' | text script)"
+
+# -- 音声化のリクエスト（tts-requests） -----------------------------------------
+req="$tmp_root/req"
+assert_eq "発言ごとにリクエストを書き、件数を出す" 2 \
+  "$(printf 'A\t今日は「設計」の話。\nB\tはい。\n' | text tts-requests "$req" ja-JP-Chirp3-HD-Charon ja-JP-Chirp3-HD-Kore)"
+json_get() {
+  perl -MJSON::PP -e 'local $/; open my $f, "<", $ARGV[0] or exit 1; my $v = JSON::PP->new->utf8->decode(<$f>); $v = $v->{$_} for split /\./, $ARGV[1]; binmode STDOUT, ":encoding(UTF-8)"; print $v' "$1" "$2"
+}
+assert_eq "A の発言は A の声で頼む" "ja-JP-Chirp3-HD-Charon" "$(json_get "$req/0001.json" voice.name)"
+assert_eq "B の発言は B の声で頼む" "ja-JP-Chirp3-HD-Kore" "$(json_get "$req/0002.json" voice.name)"
+assert_eq "言語は声の名前の頭から取る" "ja-JP" "$(json_get "$req/0001.json" voice.languageCode)"
+assert_eq "発言の文字をそのまま入れる" "今日は「設計」の話。" "$(json_get "$req/0001.json" input.text)"
+assert_eq "音声は LINEAR16 で頼む" "LINEAR16" "$(json_get "$req/0001.json" audioConfig.audioEncoding)"
+assert_eq "音声は 24000Hz で頼む" "24000" "$(json_get "$req/0001.json" audioConfig.sampleRateHertz)"
+
+# -- 音声化の応答（tts-audio） ---------------------------------------------------
+printf '{"audioContent": "%s"}' "$(printf 'RIFFabc' | base64)" > "$tmp_root/resp.json"
+text tts-audio "$tmp_root/out.wav" < "$tmp_root/resp.json"
+assert_eq "応答の音声を base64 から戻して書く" "RIFFabc" "$(cat "$tmp_root/out.wav")"
+printf '{"error": {"code": 403, "message": "API が無効です"}}' > "$tmp_root/resp-err.json"
+msg=$(text tts-audio "$tmp_root/out2.wav" < "$tmp_root/resp-err.json" 2>&1)
+code=$?
+assert_eq "応答に音声がなければ 1 で止まる" 1 "$code"
+assert_eq "応答に音声がなければ誤りの文面を出す" yes "$(printf '%s' "$msg" | grep -q 'API が無効です' && echo yes || echo no)"
+assert_eq "応答に音声がなければファイルを作らない" no "$([ -e "$tmp_root/out2.wav" ] && echo yes || echo no)"
+
+# -- 発言のつなぎ（concat-list） -------------------------------------------------
+assert_eq "発言の間に無音をはさんだ ffmpeg の一覧を出す" "file '0001.wav'
+file 'gap.wav'
+file '0002.wav'
+file 'gap.wav'
+file '0003.wav'" "$(text concat-list 3 gap.wav)"
+assert_eq "発言が1つなら無音をはさまない" "file '0001.wav'" "$(text concat-list 1 gap.wav)"
+
 # -- pdf-audio.sh の止まり方 ---------------------------------------------------
 fakebin="$tmp_root/fakebin"
 mkdir -p "$fakebin"
@@ -231,6 +284,145 @@ msg=$(PATH="$fakebin:$PATH" "$skill/pdf-audio.sh" -w "$tmp_root/work" "$pdf" 2>&
 code=$?
 assert_eq "文字のない PDF なら 3 で止まる" 3 "$code"
 assert_eq "文字のない PDF ならその旨を出す" yes "$(printf '%s' "$msg" | grep -q '文字が取れません' && echo yes || echo no)"
+
+# -- pdf-audio.sh の対話の形 ----------------------------------------------------
+# pdftotext・swift・gcloud・curl・ffmpeg・ffprobe を偽物に差し替える。偽物の呼ばれ方は $log に残す
+dlgbin="$tmp_root/dlgbin"
+log="$tmp_root/log"
+mkdir -p "$dlgbin" "$log"
+cat > "$dlgbin/pdftotext" <<'EOF'
+#!/bin/bash
+out="${*: -1}"
+printf '1.1 はじめの節\nはじめの節の本文です。ここに説明が続きます。\n\f1.2 つぎの節\nつぎの節の本文です。ここにも説明が続きます。\n\f' > "$out"
+EOF
+cat > "$dlgbin/pdfinfo" <<'EOF'
+#!/bin/bash
+printf 'Title:          本の題\nAuthor:         著者\n'
+EOF
+cat > "$dlgbin/swift" <<'EOF'
+#!/bin/bash
+printf '1\t2\t1.1 はじめの節\n2\t2\t1.2 つぎの節\n'
+EOF
+cat > "$dlgbin/gcloud" <<'EOF'
+#!/bin/bash
+[ "$*" = "auth print-access-token" ] || exit 1
+echo TOKEN123
+EOF
+# -o の先に応答を書き、-w の代わりに状態の番号を出す。FAKE_CURL_STATUS で失敗させる
+cat > "$dlgbin/curl" <<'EOF'
+#!/bin/bash
+out="" data=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift ;;
+    -H) echo "$2" >> "$FAKE_LOG/headers" ; shift ;;
+    --data-binary) data="${2#@}"; shift ;;
+  esac
+  shift
+done
+n="$FAKE_LOG/req.$$"
+cp "$data" "$n"
+if [ "${FAKE_CURL_STATUS:-200}" = 200 ]; then
+  printf '{"audioContent": "%s"}' "$(printf 'RIFF' | base64)" > "$out"
+elif [ "$FAKE_CURL_STATUS" = 400 ]; then
+  printf '{"error": {"code": 400, "message": "This request contains sentences that are too long."}}' > "$out"
+else
+  printf '{"error": {"code": 403, "message": "課金が無効です"}}' > "$out"
+fi
+printf '%s' "${FAKE_CURL_STATUS:-200}"
+EOF
+cat > "$dlgbin/ffmpeg" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$FAKE_LOG/ffmpeg"
+echo audio > "${*: -1}"
+EOF
+cat > "$dlgbin/ffprobe" <<'EOF'
+#!/bin/bash
+echo 1.5
+EOF
+chmod +x "$dlgbin"/*
+export FAKE_LOG="$log"
+dpdf="$tmp_root/dlg/book.pdf"
+dwork="$tmp_root/dlg/book.audio"
+mkdir -p "$tmp_root/dlg"
+: > "$dpdf"
+dlg() {
+  PATH="$dlgbin:$PATH" "$skill/pdf-audio.sh" -w "$dwork" "$@" "$dpdf"
+}
+curl_calls() {
+  find "$log" -name 'req.*' | wc -l | tr -d ' '
+}
+reset_log() {
+  rm -rf "$log" && mkdir -p "$log"
+}
+
+assert_eq "-n なら章分けまでして chapters.tsv のパスを出す" "$dwork/chapters.tsv" "$(dlg -n 2>/dev/null)"
+assert_eq "-n なら節ごとの本文を書く" yes "$([ -s "$dwork/chapters/002.txt" ] && echo yes || echo no)"
+assert_eq "-n なら音声を作らない" no "$([ -e "$dwork/audio" ] && echo yes || echo no)"
+
+msg=$(PDF_AUDIO_PROJECT="" dlg -m dialogue 2>&1 >/dev/null)
+code=$?
+assert_eq "対話の形で課金先のプロジェクトがなければ 2 で止まる" 2 "$code"
+assert_eq "課金先のプロジェクトがなければその旨を出す" yes "$(printf '%s' "$msg" | grep -q 'PDF_AUDIO_PROJECT' && echo yes || echo no)"
+dlg -m x >/dev/null 2>&1
+assert_eq "-m に知らない形を渡せば 2 で止まる" 2 "$?"
+
+msg=$(dlg -m dialogue -p proj 2>&1 >/dev/null)
+code=$?
+assert_eq "台本のない節があれば 4 で止まる" 4 "$code"
+assert_eq "台本のない節の台本のパスを出す" yes "$(printf '%s' "$msg" | grep -q "dialogue/002.tsv" && echo yes || echo no)"
+
+mkdir -p "$dwork/dialogue"
+printf 'A\tはじめの節です。\nB\tはい。\n' > "$dwork/dialogue/001.tsv"
+printf 'A\tつぎの節です。\n' > "$dwork/dialogue/002.tsv"
+reset_log
+out=$(dlg -m dialogue -p proj 2>/dev/null)
+code=$?
+assert_eq "台本がそろえば対話の音声の本を作って 0 で終わる" 0 "$code"
+assert_eq "対話の音声の本は <PDF の名前>.dialogue.m4b にする" yes "$([ -s "$tmp_root/dlg/book.dialogue.m4b" ] && echo yes || echo no)"
+assert_eq "発言ごとに音声化を頼む" 3 "$(curl_calls)"
+assert_eq "gcloud の認証のトークンを付ける" yes "$(grep -qx 'Authorization: Bearer TOKEN123' "$log/headers" && echo yes || echo no)"
+assert_eq "課金先のプロジェクトを x-goog-user-project で渡す" yes "$(grep -qx 'x-goog-user-project: proj' "$log/headers" && echo yes || echo no)"
+assert_eq "既定の声は A が Charon、B が Kore" "ja-JP-Chirp3-HD-Charon ja-JP-Chirp3-HD-Kore" \
+  "$(cat "$log"/req.* | grep -o 'ja-JP-Chirp3-HD-[A-Za-z]*' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+meta="$dwork/dialogue-audio/metadata.txt"
+assert_eq "節ごとに章の印を付ける" "title=1.1 はじめの節
+title=1.2 つぎの節" "$(grep '^title=1' "$meta")"
+assert_eq "書名に対話の形と付ける" "title=本の題（対話）" "$(sed -n 2p "$meta")"
+
+reset_log
+PDF_AUDIO_PROJECT=proj dlg -m dialogue >/dev/null 2>&1
+assert_eq "課金先は環境変数 PDF_AUDIO_PROJECT でも渡せる" 0 "$?"
+assert_eq "台本が前の回と同じ節は作り直さない" 0 "$(curl_calls)"
+
+printf 'A\tつぎの節を直しました。\n' > "$dwork/dialogue/002.tsv"
+reset_log
+dlg -m dialogue -p proj >/dev/null 2>&1
+assert_eq "台本を直した節だけ作り直す" 1 "$(curl_calls)"
+
+reset_log
+dlg -m dialogue -p proj -B ja-JP-Chirp3-HD-Aoede >/dev/null 2>&1
+assert_eq "声を変えたら作り直す" 3 "$(curl_calls)"
+assert_eq "-B で聞き手役の声を変えられる" yes "$(grep -q 'ja-JP-Chirp3-HD-Aoede' "$log"/req.* && echo yes || echo no)"
+
+printf '# この節は飛ばす\n' > "$dwork/dialogue/002.tsv"
+done_msg=$(dlg -m dialogue -p proj -B ja-JP-Chirp3-HD-Aoede 2>/dev/null)
+assert_eq "完了の文面の章の数に、飛ばした節を数えない" yes "$(printf '%s' "$done_msg" | grep -q '（1 章）' && echo yes || echo no)"
+assert_eq "発言のない台本の節は章にしない" "title=1.1 はじめの節" "$(grep '^title=1' "$meta")"
+
+assert_eq "-c なら対話のその節だけを作って音声のパスを出す" "$dwork/dialogue-audio/001.m4a" "$(dlg -m dialogue -p proj -c 1 2>/dev/null)"
+
+printf 'A\t失敗させる節です。\n' > "$dwork/dialogue/001.tsv"
+msg=$(FAKE_CURL_STATUS=403 dlg -m dialogue -p proj -c 1 2>&1 >/dev/null)
+code=$?
+assert_eq "音声化に失敗したら 1 で止まる" 1 "$code"
+assert_eq "音声化に失敗したら応答の誤りを出す" yes "$(printf '%s' "$msg" | grep -q '課金が無効です' && echo yes || echo no)"
+msg=$(FAKE_CURL_STATUS=400 dlg -m dialogue -p proj -c 1 2>&1 >/dev/null)
+assert_eq "文が長すぎて断られたら、何番目の発言かと直し方を出す" yes \
+  "$(printf '%s' "$msg" | grep -q '1番目の発言.*「。」で短く分けて' && echo yes || echo no)"
+reset_log
+dlg -m dialogue -p proj -c 1 >/dev/null 2>&1
+assert_eq "音声化に失敗した節は、次の回に作り直す" 1 "$(curl_calls)"
 
 if [ "$failures" -ne 0 ]; then
   echo "$failures failed"
