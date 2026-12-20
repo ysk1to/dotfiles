@@ -14,9 +14,14 @@
 #   pdf-audio-text.pl chars                                 < script の出力   発言の字数を合わせて出す
 #   pdf-audio-text.pl tts-requests <出力先> <A の声> <B の声>  < script の出力   発言ごとの text:synthesize のリクエスト（0001.json …）を書き、件数を出す
 #   pdf-audio-text.pl gemini-requests <出力先> <モデル> <A の声> <B の声> <話し方の指示のファイル>  < script の出力
-#                                                         Gemini の2人の会話の text:synthesize のリクエスト（0001.json …）を、発言の切れ目で
-#                                                         約3,600 バイトずつに分けて書き、件数を出す
+#                                                         Gemini の2人の会話の Cloud TTS の text:synthesize のリクエスト（0001.json …）を、
+#                                                         発言の切れ目で約3,600 バイトずつに分けて書き、件数を出す
+#   pdf-audio-text.pl generate-requests <出力先> <A の声> <B の声> <話し方の指示のファイル>  < script の出力
+#                                                         同じく、Agent Platform の generateContent のリクエストを書き、件数を出す
 #   pdf-audio-text.pl tts-audio <出力の .wav>               < text:synthesize の応答   音声（audioContent）を戻して書く
+#   pdf-audio-text.pl generate-audio <出力の .wav>          < generateContent の応答   音声（inlineData）を戻して書き、
+#                                                         使用量（「入力<TAB>出力<TAB>うち音声」のトークン）を <出力>.usage に書く
+# 話し方の指示のファイルは、全体の指示の文か、話し手ごとの「A<TAB>指示」「B<TAB>指示」の行
 #   pdf-audio-text.pl concat-list <件数> <間の無音>                             発言（0001.wav …）の間に無音をはさんだ ffmpeg の concat の一覧を出す
 # しおりは「ページ<TAB>段<TAB>題」の行（outline.swift が出す）。改ページは pdftotext が出す \f。
 use strict;
@@ -33,6 +38,7 @@ my $CODE_MARK = '（コードは省略）';
 my $MAX_SENTENCE = 100;    # 対話の台本の1文の字数の上限
 my $GEMINI_MAX_TEXT   = 3600;    # Gemini の1回のリクエストの発言の文字の上限（バイト）。API の上限 4,000 バイトより少し小さくする
 my $GEMINI_MAX_PROMPT = 4000;    # Gemini の話し方の指示の上限（バイト）
+my %SPEAKER = (A => "Host", B => "Guest");    # 台本の話し手と、Gemini に渡す話し手の名前
 
 my $cmd = shift @ARGV // '';
 if    ($cmd eq 'has-text') { exit(has_text(slurp()) ? 0 : 1) }
@@ -45,11 +51,13 @@ elsif ($cmd eq 'ffmeta')   { print ffmeta(slurp(), @ARGV) }
 elsif ($cmd eq 'script')   { print dialogue_script(slurp(), @ARGV) }
 elsif ($cmd eq 'tts-requests') { print tts_requests(slurp(), @ARGV), "\n" }
 elsif ($cmd eq 'gemini-requests') { print gemini_requests(slurp(), @ARGV), "\n" }
+elsif ($cmd eq 'generate-requests') { print generate_requests(slurp(), @ARGV), "\n" }
+elsif ($cmd eq 'generate-audio') { generate_audio(@ARGV) }
 elsif ($cmd eq 'chars')        { print chars(slurp()), "\n" }
 elsif ($cmd eq 'tts-audio')    { tts_audio(@ARGV) }
 elsif ($cmd eq 'concat-list')  { print concat_list(@ARGV) }
 else {
-    print STDERR "使い方: pdf-audio-text.pl has-text|crop|clean|split|join|dict|ffmeta|script|chars|tts-requests|gemini-requests|tts-audio|concat-list ...\n";
+    print STDERR "使い方: pdf-audio-text.pl has-text|crop|clean|split|join|dict|ffmeta|script|chars|tts-requests|gemini-requests|generate-requests|tts-audio|generate-audio|concat-list ...\n";
     exit 2;
 }
 
@@ -478,25 +486,42 @@ sub tts_requests {
     return $count;
 }
 
-# Gemini の音声モデルに、2人の会話をまとめて頼む。1回の上限（発言の文字 4,000 バイト、出力 約655秒）に収まるよう、
-# 発言の切れ目で約3,600 バイトずつに分ける。3,600 バイトでおよそ190秒の音声になる
-sub gemini_requests {
-    my ($s, $outdir, $model, $voice_a, $voice_b, $prompt_file) = @_;
-    fail("使い方: gemini-requests <出力先> <モデル> <A の声> <B の声> <話し方の指示のファイル>\n") unless defined $prompt_file;
-    ($model, $voice_a, $voice_b) = map { decode('UTF-8', $_) } ($model, $voice_a, $voice_b);
-    open my $pf, '<:encoding(UTF-8)', $prompt_file or fail("話し方の指示のファイルを開けません: $prompt_file\n");
-    my $prompt = do { local $/; <$pf> } // '';
+# 話し方の指示のファイルを読む。<ファイル>。全体の文（Cloud TTS の prompt）、A の指示、B の指示を返す。
+# 「A<TAB>指示」「B<TAB>指示」の行があれば話し手ごとの指示にし、なければファイル全体を両方の指示にする
+sub read_styles {
+    my ($file) = @_;
+    open my $pf, '<:encoding(UTF-8)', $file or fail("話し方の指示のファイルを開けません: $file\n");
+    my $text = do { local $/; <$pf> } // '';
     close $pf;
-    $prompt =~ s/^\s+|\s+$//g;
-    fail("話し方の指示が長すぎます（" . bytes_of($prompt) . " バイト。${GEMINI_MAX_PROMPT} バイトまで）: $prompt_file\n")
+    $text =~ s/^\s+|\s+$//g;
+    my %by;
+    for my $line (split /\n/, $text) {
+        $by{$1} = $2 =~ s/\s+$//r if $line =~ /^([AB])\t(.*)$/;
+    }
+    my ($prompt, $a, $b);
+    if (%by) {
+        $a = $by{A} // '';
+        $b = $by{B} // '';
+        $prompt = join "\n", ($a ne '' ? "Host（解説役）: $a" : ()), ($b ne '' ? "Guest（聞き手役）: $b" : ());
+    } else {
+        $prompt = $text;
+        ($a = $text) =~ s/\s*\n\s*/ /g;
+        $b = $a;
+    }
+    fail("話し方の指示が長すぎます（" . bytes_of($prompt) . " バイト。${GEMINI_MAX_PROMPT} バイトまで）: $file\n")
         if bytes_of($prompt) > $GEMINI_MAX_PROMPT;
+    return ($prompt, $a, $b);
+}
 
-    my %alias = (A => 'Host', B => 'Guest');
+# 2人の会話を、1回の上限（発言の文字 4,000 バイト、出力 約655秒）に収まるよう、発言の切れ目で約3,600 バイトずつに分ける。
+# 3,600 バイトでおよそ190秒の音声になる。まとまりごとに [{ who => A|B, text => 発言 }, …] を返す
+sub chunk_turns {
+    my ($s) = @_;
     my (@chunks, $size);
     my $nth = 0;
     for my $line (split /\n/, $s) {
         my ($who, $said) = split /\t/, $line, 2;
-        next unless defined $said && $alias{$who};
+        next unless defined $said && $who =~ /^[AB]$/;
         $nth++;
         my $b = bytes_of($said);
         fail("${nth}番目の発言が長すぎます（${b} バイト。${GEMINI_MAX_TEXT} バイトまで）。B の相づちをはさんで分けてください\n")
@@ -505,15 +530,36 @@ sub gemini_requests {
             push @chunks, [];
             $size = 0;
         }
-        push @{ $chunks[-1] }, { speaker => $alias{$who}, text => $said };
+        push @{ $chunks[-1] }, { who => $who, text => $said };
         $size += $b;
     }
+    return @chunks;
+}
 
+# リクエストを 0001.json … に書き、件数を返す。<出力先> <リクエスト>...
+sub write_requests {
+    my ($outdir, @reqs) = @_;
     mkdir $outdir unless -d $outdir;
     my $json = JSON::PP->new->utf8->canonical;
     my $count = 0;
-    for my $turns (@chunks) {
-        my $req = {
+    for my $req (@reqs) {
+        my $f = sprintf '%s/%04d.json', $outdir, ++$count;
+        open my $fh, '>:raw', $f or fail("書けません: $f\n");
+        print $fh $json->encode($req);
+        close $fh;
+    }
+    return $count;
+}
+
+# Cloud TTS の Gemini の音声モデル（gemini-3.1-flash-tts-preview など）に、2人の会話をまとめて頼む
+sub gemini_requests {
+    my ($s, $outdir, $model, $voice_a, $voice_b, $prompt_file) = @_;
+    fail("使い方: gemini-requests <出力先> <モデル> <A の声> <B の声> <話し方の指示のファイル>\n") unless defined $prompt_file;
+    ($model, $voice_a, $voice_b) = map { decode('UTF-8', $_) } ($model, $voice_a, $voice_b);
+    my ($prompt) = read_styles($prompt_file);
+    my @reqs = map {
+        my $turns = [ map { +{ speaker => $SPEAKER{ $_->{who} }, text => $_->{text} } } @$_ ];
+        +{
             input => { prompt => $prompt, multiSpeakerMarkup => { turns => $turns } },
             voice => {
                 languageCode            => 'ja-JP',
@@ -526,13 +572,44 @@ sub gemini_requests {
                 },
             },
             audioConfig => { audioEncoding => 'LINEAR16', sampleRateHertz => 24000 },
-        };
-        my $f = sprintf '%s/%04d.json', $outdir, ++$count;
-        open my $fh, '>:raw', $f or fail("書けません: $f\n");
-        print $fh $json->encode($req);
-        close $fh;
-    }
-    return $count;
+        }
+    } chunk_turns($s);
+    return write_requests($outdir, @reqs);
+}
+
+# Agent Platform の generateContent で、Gemini の音声モデル（gemini-3.8-flash-lite-tts など）に2人の会話をまとめて頼む。
+# モデルは URL で渡すので、リクエストには入れない。会話全体の指示の欄はないので、話し方の指示は発言ごとの style に入れる。
+# 応答は既定の WAV（24000Hz）。temperature などの生成の値は送らない
+sub generate_requests {
+    my ($s, $outdir, $voice_a, $voice_b, $prompt_file) = @_;
+    fail("使い方: generate-requests <出力先> <A の声> <B の声> <話し方の指示のファイル>\n") unless defined $prompt_file;
+    ($voice_a, $voice_b) = map { decode('UTF-8', $_) } ($voice_a, $voice_b);
+    my (undef, $style_a, $style_b) = read_styles($prompt_file);
+    my %style = (A => $style_a, B => $style_b);
+    my @reqs = map {
+        my $parts = [
+            map {
+                my $meta = { speaker => $SPEAKER{ $_->{who} } };
+                $meta->{style} = $style{ $_->{who} } if $style{ $_->{who} } ne '';
+                +{ text => $_->{text}, speechMetadata => $meta }
+            } @$_
+        ];
+        +{
+            contents         => [ { role => 'user', parts => $parts } ],
+            generationConfig => {
+                responseModalities => ['AUDIO'],
+                speechConfig       => {
+                    multiSpeakerVoiceConfig => {
+                        speakerVoiceConfigs => [
+                            { speaker => 'Host',  voiceConfig => { voice => $voice_a } },
+                            { speaker => 'Guest', voiceConfig => { voice => $voice_b } },
+                        ],
+                    },
+                },
+            },
+        }
+    } chunk_turns($s);
+    return write_requests($outdir, @reqs);
 }
 
 sub bytes_of { return length Encode::encode('UTF-8', $_[0]) }
@@ -563,6 +640,62 @@ sub tts_audio {
     open my $fh, '>:raw', $out or fail("書けません: $out\n");
     print $fh decode_base64($audio);
     close $fh;
+}
+
+# generateContent の応答から音声を取り出す。音声が複数の parts に分かれていれば、WAV の中身をつないで1つの WAV にする
+sub generate_audio {
+    my ($out) = @_;
+    fail("使い方: generate-audio <出力の .wav>\n") unless defined $out;
+    binmode STDIN, ':raw';
+    local $/;
+    my $raw = <STDIN> // '';
+    my $res = eval { JSON::PP->new->utf8->decode($raw) };
+    my $cand = ref $res eq 'HASH' && ref $res->{candidates} eq 'ARRAY' ? $res->{candidates}[0] : undef;
+    my @audio = map { decode_base64($_->{inlineData}{data}) }
+        grep { ref $_->{inlineData} eq 'HASH' && ($_->{inlineData}{data} // '') ne '' }
+        @{ ref $cand eq 'HASH' && ref $cand->{content} eq 'HASH' ? $cand->{content}{parts} // [] : [] };
+    unless (@audio) {
+        my $why = ref $res eq 'HASH' && ref $res->{error} eq 'HASH' ? ($res->{error}{message} // '')
+            : ref $cand eq 'HASH' && $cand->{finishReason} ? "finishReason=$cand->{finishReason}"
+            : substr($raw, 0, 300);
+        fail("音声化の応答に音声がありません: $why\n");
+    }
+    my $wav = @audio == 1 ? $audio[0] : join_wavs(@audio);
+    open my $fh, '>:raw', $out or fail("書けません: $out\n");
+    print $fh $wav;
+    close $fh;
+
+    my $u = ref $res->{usageMetadata} eq 'HASH' ? $res->{usageMetadata} : {};
+    my ($audio_tokens) = map { $_->{tokenCount} // 0 } grep { ($_->{modality} // '') eq 'AUDIO' } @{ $u->{candidatesTokensDetails} // [] };
+    (my $usage = $out) =~ s/\.wav$//;
+    open my $uh, '>', "$usage.usage" or fail("書けません: $usage.usage\n");
+    printf $uh "%d\t%d\t%d\n", $u->{promptTokenCount} // 0, $u->{candidatesTokenCount} // 0, $audio_tokens // 0;
+    close $uh;
+}
+
+# WAV の data のかたまりの中身を返す
+sub wav_data {
+    my ($w) = @_;
+    fail("WAV ではない音声が返りました\n") unless substr($w, 0, 4) eq 'RIFF' && substr($w, 8, 4) eq 'WAVE';
+    my $pos = 12;
+    while ($pos + 8 <= length $w) {
+        my ($id, $len) = (substr($w, $pos, 4), unpack('V', substr($w, $pos + 4, 4)));
+        return substr($w, $pos + 8, $len) if $id eq 'data';
+        $pos += 8 + $len + ($len % 2);
+    }
+    fail("WAV に data がありません\n");
+}
+
+# 同じ形式の WAV をつなぐ。頭（fmt）は1つめのものを使う
+sub join_wavs {
+    my @w = @_;
+    my $pcm = join '', map { wav_data($_) } @w;
+    my $first = $w[0];
+    my $fmt_pos = index($first, 'fmt ');
+    fail("WAV に fmt がありません\n") if $fmt_pos < 0;
+    my $fmt_len = unpack('V', substr($first, $fmt_pos + 4, 4));
+    my $fmt = substr($first, $fmt_pos, 8 + $fmt_len);
+    return 'RIFF' . pack('V', 4 + length($fmt) + 8 + length $pcm) . 'WAVE' . $fmt . 'data' . pack('V', length $pcm) . $pcm;
 }
 
 sub concat_list {
