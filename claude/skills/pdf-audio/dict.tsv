@@ -1,0 +1,19 @@
+# pdf-audio の既定の読みの辞書。「表記<TAB>読み」の1行1語。# で始まる行と空行は読まない。
+# 長い表記から先に当てる。どの本にも使える語だけを置き、本ごとの語は作業ディレクトリの dict.tsv に書く
+GitHub	ギットハブ
+GitLab	ギットラボ
+Git	ギット
+JavaScript	ジャバスクリプト
+TypeScript	タイプスクリプト
+MySQL	マイエスキューエル
+PostgreSQL	ポストグレスキューエル
+SQL	エスキューエル
+JSON	ジェイソン
+YAML	ヤムル
+Kubernetes	クバネティス
+nginx	エンジンエックス
+Linux	リナックス
+CLI	シーエルアイ
+e.g.	たとえば
+i.e.	すなわち
+etc.	など

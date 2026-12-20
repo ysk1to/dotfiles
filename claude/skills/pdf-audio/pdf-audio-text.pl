@@ -1,0 +1,332 @@
+#!/usr/bin/perl
+# pdf-audio の文字の処理。pdf-audio.sh から呼ぶ。判断の要らない処理だけをここに置き、tests/pdf-audio.test.sh で確かめる。
+# 使い方:
+#   pdf-audio-text.pl has-text                              < 取り出した文字   文字があれば 0、なければ 1
+#   pdf-audio-text.pl clean                                 < 取り出した文字   ページ番号・柱・コード・図の文字を除く（改ページは残す）
+#   pdf-audio-text.pl split <しおり> <出力先> <段> <書名> [飛ばす見出し]   < 整形した文字
+#                                                         章ごとのファイル（001.txt …）を書き、「番号<TAB>題」を出す。飛ばす見出しは正規表現
+#   pdf-audio-text.pl join                                  < 章の本文         行の途中の改行をつなぐ
+#   pdf-audio-text.pl dict [辞書]...                         < 文字             「表記<TAB>読み」の辞書で置き換える
+#   pdf-audio-text.pl ffmeta <書名> <著者>                  < 「題<TAB>ミリ秒」 ffmpeg の章の印（FFMETADATA）を出す
+# しおりは「ページ<TAB>段<TAB>題」の行（outline.swift が出す）。改ページは pdftotext が出す \f。
+use strict;
+use warnings;
+use utf8;
+use open qw(:std :encoding(UTF-8));
+use Encode qw(decode);
+
+my $CODE_MARK = '（コードは省略）';
+
+my $cmd = shift @ARGV // '';
+if    ($cmd eq 'has-text') { exit(has_text(slurp()) ? 0 : 1) }
+elsif ($cmd eq 'clean')    { print clean(slurp()) }
+elsif ($cmd eq 'split')    { split_chapters(@ARGV) }
+elsif ($cmd eq 'join')     { print join_lines(slurp()) }
+elsif ($cmd eq 'dict')     { print apply_dict(slurp(), @ARGV) }
+elsif ($cmd eq 'ffmeta')   { print ffmeta(slurp(), @ARGV) }
+else {
+    print STDERR "使い方: pdf-audio-text.pl has-text|clean|split|join|dict|ffmeta ...\n";
+    exit 2;
+}
+
+sub slurp {
+    local $/;
+    my $s = <STDIN>;
+    return $s // '';
+}
+
+# ページあたり20文字（空白を除く）に届かなければ、文字のない PDF（画像だけ）とみなす
+sub has_text {
+    my ($s) = @_;
+    my $pages = () = $s =~ /\f/g;
+    $pages = 1 if $pages < 1;
+    (my $chars = $s) =~ s/\s+//g;
+    return length($chars) >= 20 * $pages;
+}
+
+# --- clean ---------------------------------------------------------------
+
+sub clean {
+    my ($s) = @_;
+    my @pages = split /\f/, $s, -1;
+    my $last = pop @pages;    # 最後の \f のあと（ふつうは空）
+    push @pages, $last if defined $last && $last =~ /\S/;
+    my @lines = map { [ split /\n/, $_ ] } @pages;
+
+    @lines = map { [ grep { !is_page_number($_) } @$_ ] } @lines;
+    @lines = strip_running_heads(@lines);
+    @lines = map { [ drop_figure_text(replace_code(@$_)) ] } @lines;
+
+    my $out = join "\f", map { join("\n", @$_) . "\n" } @lines;
+    $out .= "\f" if @lines && $s =~ /\f\s*\z/;
+    return $out;
+}
+
+sub is_page_number {
+    my ($l) = @_;
+    return $l =~ /^\s*[-–—]?\s*(\d+|[ivxlcIVXLC]+)\s*[-–—]?\s*$/ || $l =~ /^\s*\d+\s*\/\s*\d+\s*$/;
+}
+
+# 各ページの先頭と末尾の2行のうち、端の数字（ページ番号）と空白を除いて同じ行が3ページ以上に出るものを柱とみなして除く。
+# 柱は短いので、40文字を超える行は柱としない。取り出しで柱が本文の間に入ることがあるので、端から5行までを見る
+sub strip_running_heads {
+    my @pages = @_;
+    my $key = sub { (my $k = $_[0]) =~ s/^[\d\s]+|[\d\s]+$//g; $k =~ s/\s+//g; return $k };
+    my %count;
+    for my $p (@pages) {
+        my %seen;
+        $seen{ $key->($_) } = 1 for edge_lines($p);
+        $count{$_}++ for grep { $_ ne '' && length($_) <= 40 } keys %seen;
+    }
+    my %head = map { $_ => 1 } grep { $count{$_} >= 3 } keys %count;
+    return @pages unless %head;
+    my @out;
+    for my $p (@pages) {
+        my @l = @$p;
+        my %edge = map { $_ => 1 } edge_indices(@l);
+        push @out, [ map { $l[$_] } grep { !($edge{$_} && $head{ $key->($l[$_]) }) } 0 .. $#l ];
+    }
+    return @out;
+}
+
+sub edge_lines {
+    my ($p) = @_;
+    return map { $p->[$_] } edge_indices(@$p);
+}
+
+# 空でない行のうち、先頭の5行と末尾の5行の位置
+sub edge_indices {
+    my @l = @_;
+    my @idx = grep { $l[$_] =~ /\S/ } 0 .. $#l;
+    return @idx if @idx <= 10;
+    return @idx[ 0 .. 4, $#idx - 4 .. $#idx ];
+}
+
+# 英数字と記号だけで、コードらしい記号かキーワードがある行。$ で始まるコマンドの行
+sub is_code_line {
+    my ($l) = @_;
+    return 1 if $l =~ /^\s*\$\s+\S/;
+    return 0 if $l =~ /[^\x00-\x7f]/;
+    return 0 unless $l =~ /\S/;
+    return 1 if $l =~ /[{};=<>\[\]]|\(\)|\w\(|->|=>|:=/;
+    return 1 if $l =~ /^\s*(import|from|def|func|class|return|package|var|let|const|fn|pub|use|end|else|elif|fi|done|SELECT|INSERT|UPDATE|DELETE|CREATE)\b/;
+    return 0;
+}
+
+# コードの中でだけコードとみなす行（空行とコメントの行）
+sub is_weak_code_line {
+    my ($l) = @_;
+    return $l !~ /\S/ || $l =~ m{^\s*(#|//|/\*|\*|--)};
+}
+
+sub replace_code {
+    my @l = @_;
+    my @out;
+    my $i = 0;
+    while ($i < @l) {
+        if (is_code_line($l[$i])) {
+            my $j = $i;
+            my $end = $i;
+            while (++$j < @l) {
+                if    (is_code_line($l[$j]))      { $end = $j }
+                elsif (!is_weak_code_line($l[$j])) { last }
+            }
+            push @out, $CODE_MARK;
+            $i = $end + 1;
+        } else {
+            push @out, $l[$i++];
+        }
+    }
+    return @out;
+}
+
+# 10文字以下で、文の終わりでも箇条書きでもない行が4行以上続くものを、図表の中の文字とみなして除く
+sub is_short_fragment {
+    my ($l) = @_;
+    (my $t = $l) =~ s/^\s+|\s+$//g;
+    return 0 if $t eq '' || $t eq $CODE_MARK;
+    return 0 if length($t) > 10;
+    return 0 if $t =~ /[。．.！？!?]$/;
+    return 0 if $t =~ /^([・•●○■□◆◇▪\-*]|\d+[.)．）]|[（(]\d+[)）])/;
+    return 1;
+}
+
+# 間の空行は続きとみなす（表の中の文字は空行をはさんで出ることが多い）
+sub drop_figure_text {
+    my @l = @_;
+    my @out;
+    my $i = 0;
+    while ($i < @l) {
+        unless (is_short_fragment($l[$i])) {
+            push @out, $l[$i++];
+            next;
+        }
+        my ($j, $end, $n) = ($i, $i, 0);
+        while ($j < @l) {
+            if    (is_short_fragment($l[$j])) { $end = $j; $n++ }
+            elsif ($l[$j] =~ /\S/)            { last }
+            $j++;
+        }
+        push @out, @l[ $i .. $end ] if $n < 4;
+        $i = $end + 1;
+    }
+    return @out;
+}
+
+# --- join ----------------------------------------------------------------
+
+# 文の終わりで終わる行のあとで区切る。段落のはじめにある、ほかの行（多くの行の長さ）の半分より短い行は、
+# 見出しとみなして句点を足して区切る。ただし、かっこで始まる行やかっこが閉じていない行は、取り出しで切れた行とみなしてつなぐ
+sub join_lines {
+    my ($s) = @_;
+    $s =~ s/\f//g;
+    my @lines = map { s/^\s+|\s+$//gr } split /\n/, $s;
+    my @lens = sort { $a <=> $b } map {length} grep { $_ ne '' && $_ ne $CODE_MARK } @lines;
+    my $typical = @lens ? $lens[ int(@lens * 0.8) < @lens ? int(@lens * 0.8) : $#lens ] : 0;
+
+    my @paras;
+    my $cur = '';
+    my $flush = sub { push @paras, $cur if $cur ne ''; $cur = '' };
+    for my $l (@lines) {
+        if ($l eq '') { $flush->(); next }
+        if ($l eq $CODE_MARK) { $flush->(); push @paras, $l; next }
+        my $starts = $cur eq '';
+        if ($starts) {
+            $cur = $l;
+        } elsif ($cur =~ /[A-Za-z0-9]$/ && $l =~ /^[A-Za-z0-9]/) {
+            $cur .= " $l";
+        } else {
+            $cur .= $l;
+        }
+        if ($l =~ /[。．！？!?」』）)]$/) {
+            $flush->();
+        } elsif ($starts && is_heading($l, $typical)) {
+            $cur .= '。';
+            $flush->();
+        }
+    }
+    $flush->();
+    return join('', map {"$_\n"} @paras);
+}
+
+sub is_heading {
+    my ($l, $typical) = @_;
+    return 0 unless length($l) < $typical * 0.5;
+    return 0 if $l =~ /[、，,:：]$/;
+    return 0 if $l =~ /^[「『（(【〈《“]/;
+    for my $pair (['「', '」'], ['『', '』'], ['（', '）'], ['(', ')']) {
+        my ($o, $c) = @$pair;
+        my $open  = () = $l =~ /\Q$o\E/g;
+        my $close = () = $l =~ /\Q$c\E/g;
+        return 0 if $open != $close;
+    }
+    return 1;
+}
+
+# --- dict ----------------------------------------------------------------
+
+sub apply_dict {
+    my ($s, @files) = @_;
+    my %dict;
+    for my $f (@files) {
+        next unless defined $f;
+        open my $fh, '<:encoding(UTF-8)', $f or die "辞書を開けません: $f\n";
+        while (my $line = <$fh>) {
+            chomp $line;
+            $line =~ s/\r$//;
+            next if $line =~ /^\s*(#|$)/;
+            my ($from, $to) = split /\t/, $line, 2;
+            next unless defined $to && $from ne '';
+            $dict{$from} = $to;
+        }
+        close $fh;
+    }
+    return $s unless %dict;
+    my $re = join '|', map {quotemeta} sort { length($b) <=> length($a) || $a cmp $b } keys %dict;
+    $s =~ s/($re)/$dict{$1}/g;
+    return $s;
+}
+
+# --- split ---------------------------------------------------------------
+
+sub split_chapters {
+    my ($outline_file, $outdir, $level, $title, $skip) = @_;
+    ($title, $skip) = map { defined $_ ? decode('UTF-8', $_) : $_ } ($title, $skip);
+    die "使い方: pdf-audio-text.pl split <しおり> <出力先> <段> <書名> [飛ばす見出しの正規表現]\n" unless defined $title;
+    my $skip_re = defined $skip && $skip ne '' ? qr/$skip/ : undef;
+    my @pages = split /\f/, slurp(), -1;
+    pop @pages if @pages && $pages[-1] !~ /\S/;
+
+    my @marks;    # [ページ（1から）, 題]
+    open my $fh, '<:encoding(UTF-8)', $outline_file or die "しおりを開けません: $outline_file\n";
+    while (my $line = <$fh>) {
+        chomp $line;
+        my ($page, $lv, $t) = split /\t/, $line, 3;
+        next unless defined $t && $page =~ /^\d+$/ && $lv =~ /^\d+$/ && $lv <= $level;
+        next if @marks && $page <= $marks[-1][0];
+        push @marks, [ $page, $t ];
+    }
+    close $fh;
+    @marks = ([ 1, $title ]) unless @marks;
+    unshift @marks, [ 1, '前付け' ] if $marks[0][0] > 1;
+
+    # 全ページの行を1列に並べ、各章の始まりの位置を決める。
+    # 章のはじめのページに題と同じ行（空白を除いて）があれば、そこから始める（ページの途中で始まる章のため）
+    my @flat;    # [ページの位置（0から）, 行]
+    for my $p (0 .. $#pages) {
+        push @flat, [ $p, $_ ] for split /\n/, $pages[$p];
+    }
+    my $key = sub { return $_[0] =~ s/\s+//gr };
+    my @start;
+    for my $m (@marks) {
+        my @on_page = grep { $flat[$_][0] == $m->[0] - 1 } 0 .. $#flat;
+        my ($hit) = grep { $key->($flat[$_][1]) eq $key->($m->[1]) } @on_page;
+        my $first = @on_page ? $on_page[0] : (grep { $flat[$_][0] >= $m->[0] - 1 } 0 .. $#flat)[0];
+        push @start, $hit // $first // scalar @flat;
+    }
+
+    mkdir $outdir unless -d $outdir;
+    unlink glob("$outdir/*.txt");
+    my $count = 0;
+    for my $i (0 .. $#marks) {
+        # 飛ばす見出し（表紙・目次など）の章は、そのページごと作らない
+        next if $skip_re && $marks[$i][1] =~ $skip_re;
+        my $from = $start[$i];
+        my $to   = $i < $#marks ? $start[ $i + 1 ] - 1 : $#flat;
+        my @lines = $from <= $to ? @flat[ $from .. $to ] : ();
+        # 章のはじめの行が題と同じなら除く。題として読むので2度読まない
+        my ($firstl) = grep { $lines[$_][1] =~ /\S/ } 0 .. $#lines;
+        splice @lines, $firstl, 1 if defined $firstl && $key->($lines[$firstl][1]) eq $key->($marks[$i][1]);
+        my $body = '';
+        for my $k (0 .. $#lines) {
+            $body .= "\n" . ($k > 0 && $lines[$k][0] != $lines[ $k - 1 ][0] ? "\f" : '') . $lines[$k][1];
+        }
+        my $n = sprintf '%03d', ++$count;
+        open my $out, '>:encoding(UTF-8)', "$outdir/$n.txt" or die "書けません: $outdir/$n.txt\n";
+        print $out $marks[$i][1], $body, "\n";
+        close $out;
+        print "$n\t$marks[$i][1]\n";
+    }
+}
+
+# --- ffmeta --------------------------------------------------------------
+
+sub ffescape { return $_[0] =~ s/([=;#\\\n])/\\$1/gr }
+
+sub ffmeta {
+    my ($s, $title, $artist) = @_;
+    ($title, $artist) = map { defined $_ ? decode('UTF-8', $_) : $_ } ($title, $artist);
+    my $out = ";FFMETADATA1\n";
+    $out .= 'title=' . ffescape($title) . "\nalbum=" . ffescape($title) . "\n" if defined $title && $title ne '';
+    $out .= 'artist=' . ffescape($artist) . "\n" if defined $artist && $artist ne '';
+    $out .= "genre=Audiobook\n";
+    my $start = 0;
+    for my $line (split /\n/, $s) {
+        my ($t, $ms) = split /\t/, $line, 2;
+        next unless defined $ms && $ms =~ /^\d+$/;
+        my $end = $start + $ms;
+        $out .= "[CHAPTER]\nTIMEBASE=1/1000\nSTART=$start\nEND=$end\ntitle=" . ffescape($t) . "\n";
+        $start = $end;
+    }
+    return $out;
+}
