@@ -2,6 +2,7 @@
 # pdf-audio の文字の処理。pdf-audio.sh から呼ぶ。判断の要らない処理だけをここに置き、tests/pdf-audio.test.sh で確かめる。
 # 使い方:
 #   pdf-audio-text.pl has-text                              < 取り出した文字   文字があれば 0、なければ 1
+#   pdf-audio-text.pl crop                                  < pdftotext -bbox-layout の出力   ページの横の柱を除いて取り出す範囲（pdftotext の -x -y -W -H）を出す。柱がなければ何も出さない
 #   pdf-audio-text.pl clean                                 < 取り出した文字   ページ番号・柱・コード・図の文字を除く（改ページは残す）
 #   pdf-audio-text.pl split <しおり> <出力先> <段> <書名> [飛ばす見出し]   < 整形した文字
 #                                                         章ごとのファイル（001.txt …）を書き、「番号<TAB>題」を出す。飛ばす見出しは正規表現
@@ -20,6 +21,8 @@ use open qw(:std :encoding(UTF-8));
 use Encode qw(decode);
 use JSON::PP ();
 use MIME::Base64 qw(decode_base64);
+use List::Util qw(max min);
+use POSIX ();
 
 my $CODE_MARK = '（コードは省略）';
 my $MAX_SENTENCE = 100;    # 対話の台本の1文の字数の上限
@@ -27,6 +30,7 @@ my $MAX_SENTENCE = 100;    # 対話の台本の1文の字数の上限
 my $cmd = shift @ARGV // '';
 if    ($cmd eq 'has-text') { exit(has_text(slurp()) ? 0 : 1) }
 elsif ($cmd eq 'clean')    { print clean(slurp()) }
+elsif ($cmd eq 'crop')     { print crop_args(slurp()) }
 elsif ($cmd eq 'split')    { split_chapters(@ARGV) }
 elsif ($cmd eq 'join')     { print join_lines(slurp()) }
 elsif ($cmd eq 'dict')     { print apply_dict(slurp(), @ARGV) }
@@ -36,7 +40,7 @@ elsif ($cmd eq 'tts-requests') { print tts_requests(slurp(), @ARGV), "\n" }
 elsif ($cmd eq 'tts-audio')    { tts_audio(@ARGV) }
 elsif ($cmd eq 'concat-list')  { print concat_list(@ARGV) }
 else {
-    print STDERR "使い方: pdf-audio-text.pl has-text|clean|split|join|dict|ffmeta|script|tts-requests|tts-audio|concat-list ...\n";
+    print STDERR "使い方: pdf-audio-text.pl has-text|crop|clean|split|join|dict|ffmeta|script|tts-requests|tts-audio|concat-list ...\n";
     exit 2;
 }
 
@@ -53,6 +57,70 @@ sub has_text {
     $pages = 1 if $pages < 1;
     (my $chars = $s) =~ s/\s+//g;
     return length($chars) >= 20 * $pages;
+}
+
+# --- crop ----------------------------------------------------------------
+
+# ページの横（本文の左右の外）に柱（章の見出しなど）がある本では、pdftotext が柱の隣の本文の行を柱と一緒に
+# ページの終わりに回すので、行の順が崩れ、節の終わりの段落が次の節に入ってしまう。柱を除いた範囲だけを取り出せば崩れない。
+# 柱は、3ページ以上に出る40文字以下の行（端の数字と空白を除いて同じ）。そのうち、本文の行の左端の下から5%より左、
+# 右端の上から5%より右にあるものを横の柱とみなす。範囲の端が本文の行にかかるときは、範囲を出さない（今までどおり全体を取り出す）
+sub crop_args {
+    my ($s) = @_;
+    my ($width, $height, $page) = (0, 0, 0);
+    my @lines;    # [ページ, xMin, xMax, 柱の比べ方の文字]
+    while ($s =~ /<page\b([^>]*)>(.*?)<\/page>/gs) {
+        my ($attr, $body) = ($1, $2);
+        $page++;
+        my ($w) = $attr =~ /\bwidth="([\d.]+)"/;
+        my ($h) = $attr =~ /\bheight="([\d.]+)"/;
+        $width  = $w if defined $w && $w > $width;
+        $height = $h if defined $h && $h > $height;
+        while ($body =~ /<line\b([^>]*)>(.*?)<\/line>/gs) {
+            my ($la, $inner) = ($1, $2);
+            my ($x0) = $la =~ /\bxMin="([\d.]+)"/;
+            my ($x1) = $la =~ /\bxMax="([\d.]+)"/;
+            next unless defined $x0 && defined $x1;
+            my $t = join '', $inner =~ />([^<]*)<\/word>/g;
+            push @lines, [ $page, $x0, $x1, head_key(unescape_html($t)) ];
+        }
+    }
+    return '' unless @lines && $width > 0 && $height > 0;
+
+    my %pages_of;
+    $pages_of{ $_->[3] }{ $_->[0] } = 1 for grep { $_->[3] ne '' && length($_->[3]) <= 40 } @lines;
+    my %head = map { $_ => 1 } grep { keys %{ $pages_of{$_} } >= 3 } keys %pages_of;
+    my @body = grep { $_->[3] ne '' && !$head{ $_->[3] } } @lines;
+    return '' unless @body && %head;
+
+    my @x0 = sort { $a <=> $b } map { $_->[1] } @body;
+    my @x1 = sort { $a <=> $b } map { $_->[2] } @body;
+    my $body_left  = $x0[ int($#x0 * 0.05) ];
+    my $body_right = $x1[ int($#x1 * 0.95) ];
+    my @left  = grep { $head{ $_->[3] } && $_->[2] <= $body_left } @lines;
+    my @right = grep { $head{ $_->[3] } && $_->[1] >= $body_right } @lines;
+    return '' unless @left || @right;
+
+    my $x = @left ? int(max(map { $_->[2] } @left)) + 1 : 0;
+    my $r = @right ? int(min(map { $_->[1] } @right)) : POSIX::ceil($width);
+    return '' if grep { ($_->[1] < $x && $_->[2] > $x) || ($_->[1] < $r && $_->[2] > $r) } @body;
+    return sprintf "-x %d -y 0 -W %d -H %d\n", $x, $r - $x, POSIX::ceil($height);
+}
+
+sub unescape_html {
+    my ($t) = @_;
+    my %ent = (amp => '&', lt => '<', gt => '>', quot => '"', apos => "'");
+    $t =~ s/&(amp|lt|gt|quot|apos);/$ent{$1}/g;
+    $t =~ s/&#x([0-9a-fA-F]+);/chr(hex $1)/ge;
+    $t =~ s/&#(\d+);/chr($1)/ge;
+    return $t;
+}
+
+# 柱を比べるときの文字。端の数字（ページ番号）と空白を除く
+sub head_key {
+    (my $k = $_[0]) =~ s/^[\d\s]+|[\d\s]+$//g;
+    $k =~ s/\s+//g;
+    return $k;
 }
 
 # --- clean ---------------------------------------------------------------
@@ -82,7 +150,7 @@ sub is_page_number {
 # 柱は短いので、40文字を超える行は柱としない。取り出しで柱が本文の間に入ることがあるので、端から5行までを見る
 sub strip_running_heads {
     my @pages = @_;
-    my $key = sub { (my $k = $_[0]) =~ s/^[\d\s]+|[\d\s]+$//g; $k =~ s/\s+//g; return $k };
+    my $key = \&head_key;
     my %count;
     for my $p (@pages) {
         my %seen;

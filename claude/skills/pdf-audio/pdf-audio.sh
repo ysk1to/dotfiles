@@ -23,7 +23,7 @@
 #   -t 書名     書名（既定: PDF の Title、なければファイル名）
 #   -a 著者     著者（既定: PDF の Author）
 #   -f          途中の結果を使わず、初めから作り直す
-# 途中の結果（text.txt・clean.txt・chapters/・read/・audio/）は作業ディレクトリに残す。
+# 途中の結果（layout.html・crop.txt・text.txt・clean.txt・chapters/・read/・audio/）は作業ディレクトリに残す。
 # 音声は、読み上げる文字（read/NNN.txt）が前の回と同じ章だけ作り直さない。辞書を足したら、もう一度実行すれば変わった章だけ作り直す。
 # 対話の音声は dialogue-audio/ に置き、台本（辞書を当てたあと）と声が前の回と同じ節は作り直さない。発言のない台本の節は章にしない。
 # 終了コード: 0 完了 / 1 失敗 / 2 使い方の誤り / 3 文字が取れない PDF / 4 対話の台本がない節がある
@@ -124,9 +124,15 @@ stale() {
   [ "$force" -eq 1 ] || [ ! -s "$1" ] || [ "$pdf" -nt "$1" ]
 }
 
-# 1. 文字を取り出す
-if stale "$work/text.txt"; then
-  pdftotext -enc UTF-8 "$pdf" "$work/text.txt" || { echo "pdftotext に失敗しました" >&2; exit 1; }
+# 1. 文字を取り出す。ページの横に柱がある本は、柱を除いた範囲だけを取り出す
+#    （柱の隣の本文の行が、柱と一緒にページの終わりに回されて、順が崩れるため）。
+#    決めた範囲は crop.txt に残す。crop.txt がなければ、範囲を決める前の回の文字とみなして取り出し直す
+if stale "$work/text.txt" || [ ! -f "$work/crop.txt" ]; then
+  pdftotext -enc UTF-8 -bbox-layout "$pdf" "$work/layout.html" || { echo "pdftotext に失敗しました" >&2; exit 1; }
+  crop=$(text crop < "$work/layout.html") || exit 1
+  read -ra crop_args <<< "$crop"
+  pdftotext -enc UTF-8 "${crop_args[@]}" "$pdf" "$work/text.txt" || { echo "pdftotext に失敗しました" >&2; exit 1; }
+  printf '%s\n' "$crop" > "$work/crop.txt"
 fi
 if ! text has-text < "$work/text.txt"; then
   echo "PDF から文字が取れません（画像だけの PDF のようです）。OCR にはまだ対応していません" >&2
