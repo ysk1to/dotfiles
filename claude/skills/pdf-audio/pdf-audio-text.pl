@@ -374,11 +374,27 @@ sub split_chapters {
         push @flat, [ $p, $_ ] for split /\n/, $pages[$p];
     }
     my $key = sub { return $_[0] =~ s/\s+//gr };
+    # 位置 $i から始まる見出しが題と同じ（空白を除いて）なら、見出しの最後の行の位置を返す。
+    # 見出しが「補講」と「2-5. …」のように複数行（間の空行は飛ばす。3行まで）に分かれていても、つないで比べる
+    my $heading = sub {
+        my ($i, $t) = @_;
+        my $want = $key->($t);
+        return undef if $want eq '' || $i > $#flat || $flat[$i][1] !~ /\S/;
+        my ($got, $n) = ('', 0);
+        for my $j ($i .. $#flat) {
+            last if $flat[$j][0] != $flat[$i][0];
+            next if $flat[$j][1] !~ /\S/;
+            $got .= $key->($flat[$j][1]);
+            return $j if $got eq $want;
+            last if ++$n >= 3 || index($want, $got) != 0;
+        }
+        return undef;
+    };
     my (@kept, @start);
     for my $m (@marks) {
         my $same = @kept && $kept[-1][0] == $m->[0];
         my @on_page = grep { $flat[$_][0] == $m->[0] - 1 } 0 .. $#flat;
-        my ($hit) = grep { (!$same || $_ > $start[-1]) && $key->($flat[$_][1]) eq $key->($m->[1]) } @on_page;
+        my ($hit) = grep { (!$same || $_ > $start[-1]) && defined $heading->($_, $m->[1]) } @on_page;
         next if $same && !defined $hit;
         my $first = @on_page ? $on_page[0] : (grep { $flat[$_][0] >= $m->[0] - 1 } 0 .. $#flat)[0];
         push @kept,  $m;
@@ -395,9 +411,12 @@ sub split_chapters {
         my $from = $start[$i];
         my $to   = $i < $#marks ? $start[ $i + 1 ] - 1 : $#flat;
         my @lines = $from <= $to ? @flat[ $from .. $to ] : ();
-        # 章のはじめの行が題と同じなら除く。題として読むので2度読まない
+        # 章のはじめの見出し（複数行のこともある）が題と同じなら除く。題として読むので2度読まない
         my ($firstl) = grep { $lines[$_][1] =~ /\S/ } 0 .. $#lines;
-        splice @lines, $firstl, 1 if defined $firstl && $key->($lines[$firstl][1]) eq $key->($marks[$i][1]);
+        if (defined $firstl) {
+            my $last = $heading->($from + $firstl, $marks[$i][1]);
+            splice @lines, $firstl, $last - $from - $firstl + 1 if defined $last && $last <= $to;
+        }
         my $body = '';
         for my $k (0 .. $#lines) {
             $body .= "\n" . ($k > 0 && $lines[$k][0] != $lines[ $k - 1 ][0] ? "\f" : '') . $lines[$k][1];
