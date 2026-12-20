@@ -2,7 +2,8 @@
 # 文字の入った PDF を、章の印つきの音声の本（.m4b）にする。iPhone のブックで聞ける。
 # 形は2つ。朗読（read）は本文を say で読み上げる。対話（dialogue）は、Claude が節ごとに書いた2人の対話の台本
 # （作業ディレクトリの dialogue/NNN.tsv。「話し手<TAB>発言」、話し手は A＝解説役・B＝聞き手役）を、
-# Google Cloud Text-to-Speech で1発言ずつ音声にしてつなぐ。
+# Google Cloud Text-to-Speech で音声にする。既定のエンジン（gemini）は、Gemini の音声モデルで2人の会話を
+# 約3,600 バイトずつまとめて作ってつなぐ。chirp は Chirp 3: HD で1発言ずつ作ってつなぐ。
 # 使い方: pdf-audio.sh [オプション] <PDF>
 #   -m 形       read（朗読。既定）か dialogue（対話）
 #   -n          文字の取り出しと章分けまでして、chapters.tsv のパスを出して終わる（対話の台本を書く前に使う）
@@ -15,8 +16,12 @@
 #   -x 正規表現 飛ばすしおりの見出し（既定: 表紙・目次。空にすると飛ばさない）
 #   -v 声       say の声（既定: Kyoko）
 #   -r 速さ     say の速さ（1分あたりの語数。既定: say の既定）
-#   -A 声       対話の解説役（A）の声（既定: ja-JP-Chirp3-HD-Charon）
-#   -B 声       対話の聞き手役（B）の声（既定: ja-JP-Chirp3-HD-Kore）
+#   -e エンジン 対話の音声化のエンジン。gemini（既定）か chirp
+#   -A 声       対話の解説役（A）の声（既定: gemini は Charon、chirp は ja-JP-Chirp3-HD-Charon）
+#   -B 声       対話の聞き手役（B）の声（既定: gemini は Kore、chirp は ja-JP-Chirp3-HD-Kore）
+#   -M モデル   gemini の音声モデル（既定: gemini-3.1-flash-tts-preview）
+#   -P ファイル gemini に渡す会話全体の話し方の指示（既定: 作業ディレクトリの dialogue-prompt.txt、
+#               なければスキルの dialogue-prompt.txt）
 #   -p ID       対話の音声化の課金先の Google Cloud のプロジェクト（既定: 環境変数 PDF_AUDIO_PROJECT）。
 #               認証は gcloud auth print-access-token のトークンを使う
 #   -j 数       対話の音声化で同時に送るリクエストの数（既定: 4）
@@ -25,7 +30,8 @@
 #   -f          途中の結果を使わず、初めから作り直す
 # 途中の結果（layout.html・crop.txt・text.txt・clean.txt・chapters/・read/・audio/）は作業ディレクトリに残す。
 # 音声は、読み上げる文字（read/NNN.txt）が前の回と同じ章だけ作り直さない。辞書を足したら、もう一度実行すれば変わった章だけ作り直す。
-# 対話の音声は dialogue-audio/ に置き、台本（辞書を当てたあと）と声が前の回と同じ節は作り直さない。発言のない台本の節は章にしない。
+# 対話の音声は dialogue-audio/ に置き、台本（辞書を当てたあと）とエンジン・モデル・声・話し方の指示が前の回と同じ節は作り直さない。
+# 発言のない台本の節は章にしない。節ごとの発言の字数と音声の秒数を dialogue-audio/usage.tsv に書き、1冊の合計を出す（費用の見積もりに使う）。
 # 終了コード: 0 完了 / 1 失敗 / 2 使い方の誤り / 3 文字が取れない PDF / 4 対話の台本がない節がある
 
 dir=$(cd "$(dirname "$0")" && pwd)
@@ -45,6 +51,10 @@ tts_call() {
   if ! text tts-audio "${req%.json}.wav" < "$resp"; then
     local nth
     nth=$(basename "$req" .json | sed 's/^0*//')
+    if [ "$PDF_AUDIO_ENGINE" = gemini ]; then
+      echo "（HTTP $status: ${nth}番目のまとまり）" >&2
+      return 1
+    fi
     echo "（HTTP $status: ${nth}番目の発言）" >&2
     if grep -q 'too long' "$resp"; then
       echo "${nth}番目の発言の文が長すぎます。台本のその発言を「。」で短く分けてください（1文60字ほどまで。数字の多い文はもっと短く）" >&2
@@ -63,12 +73,16 @@ usage() {
 }
 
 out="" work="" chapter="" level=2 skip="^(表紙|目次|Contents|Table of Contents)$" voice="Kyoko" rate="" title="" author="" force=0
-mode=read prepare=0 voice_a="ja-JP-Chirp3-HD-Charon" voice_b="ja-JP-Chirp3-HD-Kore" project="${PDF_AUDIO_PROJECT:-}" jobs=4
+mode=read prepare=0 voice_a="" voice_b="" project="${PDF_AUDIO_PROJECT:-}" jobs=4
+engine=gemini model="gemini-3.1-flash-tts-preview" prompt_file=""
 dicts=()
-while getopts "m:no:w:d:c:l:x:v:r:A:B:p:j:t:a:fh" opt; do
+while getopts "m:no:w:d:c:l:x:v:r:e:A:B:M:P:p:j:t:a:fh" opt; do
   case "$opt" in
     m) mode="$OPTARG" ;;
     n) prepare=1 ;;
+    e) engine="$OPTARG" ;;
+    M) model="$OPTARG" ;;
+    P) prompt_file="$OPTARG" ;;
     A) voice_a="$OPTARG" ;;
     B) voice_b="$OPTARG" ;;
     p) project="$OPTARG" ;;
@@ -98,6 +112,15 @@ case "$mode" in
   read | dialogue) ;;
   *) echo "-m には read か dialogue を指定してください" >&2; exit 2 ;;
 esac
+case "$engine" in
+  gemini) voice_a="${voice_a:-Charon}" voice_b="${voice_b:-Kore}" ;;
+  chirp) voice_a="${voice_a:-ja-JP-Chirp3-HD-Charon}" voice_b="${voice_b:-ja-JP-Chirp3-HD-Kore}" ;;
+  *) echo "-e には gemini か chirp を指定してください" >&2; exit 2 ;;
+esac
+if [ -n "$prompt_file" ] && [ ! -f "$prompt_file" ]; then
+  echo "話し方の指示のファイルがありません: $prompt_file" >&2
+  exit 2
+fi
 if [ "$mode" = dialogue ] && [ "$prepare" -eq 0 ] && [ -z "$project" ]; then
   echo "対話の音声化の課金先の Google Cloud のプロジェクトを、-p か環境変数 PDF_AUDIO_PROJECT で渡してください" >&2
   exit 2
@@ -118,6 +141,10 @@ fi
 mkdir -p "$work" || exit 1
 [ ${#dicts[@]} -gt 0 ] || dicts=("$dir/dict.tsv")
 [ -f "$work/dict.tsv" ] && dicts+=("$work/dict.tsv")
+if [ -z "$prompt_file" ]; then
+  prompt_file="$dir/dialogue-prompt.txt"
+  [ -f "$work/dialogue-prompt.txt" ] && prompt_file="$work/dialogue-prompt.txt"
+fi
 
 # 作り直すか: -f のとき、ファイルがないとき、PDF のほうが新しいとき
 stale() {
@@ -190,7 +217,8 @@ if [ "$mode" = read ]; then
     } | text dict "${dicts[@]}" > "$work/read/$n.txt" || exit 1
   done < "$work/chapters.tsv"
 else
-  # 対話: 台本を確かめ、発言に読みの辞書を当てる。先頭に声を書き、声を変えたら作り直すようにする
+  # 対話: 台本を確かめ、発言に読みの辞書を当てる。先頭にエンジン・モデル・声・話し方の指示を書き、変えたら作り直すようにする。
+  # 1文の長さは、長い文を断る chirp のときだけ確かめる
   adir="$work/dialogue-audio" meta_dir="$work/dialogue-audio" rel=""
   missing=()
   while IFS=$'\t' read -r n _; do
@@ -202,13 +230,22 @@ else
     printf '  %s\n' "${missing[@]}" >&2
     exit 4
   fi
+  script_args=("${dicts[@]}")
+  [ "$engine" = chirp ] || script_args=(--no-sentence-check "${dicts[@]}")
   rm -rf "$adir/speak"
   mkdir -p "$adir/speak"
   while IFS=$'\t' read -r n _; do
+    # -c のときは、その節の台本だけを確かめる
+    [ -z "$chapter" ] || [ "$n" = "$(printf '%03d' "$chapter")" ] || continue
     [ -f "$work/dialogue/$n.tsv" ] || continue
     {
-      printf '# 声\tA=%s\tB=%s\n' "$voice_a" "$voice_b"
-      text script "${dicts[@]}" < "$work/dialogue/$n.tsv" || { echo "台本の誤り: $work/dialogue/$n.tsv" >&2; exit 1; }
+      if [ "$engine" = chirp ]; then
+        printf '# 声\tA=%s\tB=%s\n' "$voice_a" "$voice_b"
+      else
+        printf '# 声\tgemini\t%s\tA=%s\tB=%s\n' "$model" "$voice_a" "$voice_b"
+        printf '# 指示\t%s\n' "$(tr '\n' ' ' < "$prompt_file")"
+      fi
+      text script "${script_args[@]}" < "$work/dialogue/$n.tsv" || { echo "台本の誤り: $work/dialogue/$n.tsv" >&2; exit 1; }
     } > "$adir/speak/$n.tsv" || exit 1
   done < "$work/chapters.tsv"
 fi
@@ -225,14 +262,19 @@ synthesize() {
   say "${args[@]}"
 }
 
-# 対話の1節を音声にする。<番号> <出力の .m4a>。発言ごとに音声にし、短い無音をはさんでつなぐ
+# 対話の1節を音声にする。<番号> <出力の .m4a>。gemini は約3,600 バイトのまとまりごと、chirp は発言ごとに音声にし、
+# 短い無音をはさんでつなぐ
 synthesize_dialogue() {
   local n=$1 m4a=$2 tmpd="$adir/.tmp-$1" count
   rm -rf "$tmpd"
   mkdir -p "$tmpd"
-  count=$(text tts-requests "$tmpd" "$voice_a" "$voice_b" < "$adir/speak/$n.tsv") || return 1
+  if [ "$engine" = chirp ]; then
+    count=$(text tts-requests "$tmpd" "$voice_a" "$voice_b" < "$adir/speak/$n.tsv") || return 1
+  else
+    count=$(text gemini-requests "$tmpd" "$model" "$voice_a" "$voice_b" "$prompt_file" < "$adir/speak/$n.tsv") || return 1
+  fi
   PDF_AUDIO_TOKEN=$(gcloud auth print-access-token) || { echo "gcloud の認証のトークンを取れません（gcloud auth login で入り直してください）" >&2; return 1; }
-  export PDF_AUDIO_TOKEN PDF_AUDIO_PROJECT="$project"
+  export PDF_AUDIO_TOKEN PDF_AUDIO_PROJECT="$project" PDF_AUDIO_ENGINE="$engine"
   printf '%s\0' "$tmpd"/*.json | xargs -0 -n 1 -P "$jobs" "$0" __tts || return 1
   ffmpeg -v error -y -f lavfi -i anullsrc=r=24000:cl=mono -t 0.35 -c:a pcm_s16le "$tmpd/gap.wav" < /dev/null || return 1
   text concat-list "$count" gap.wav > "$tmpd/list.txt" || return 1
@@ -278,21 +320,45 @@ has_audio() {
   [ "$mode" = read ] || [ "$(utterances "$1")" -gt 0 ]
 }
 
+# 音声の長さ（ミリ秒）。<.m4a>
+duration_ms() {
+  ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$1" < /dev/null | awk '{printf "%d", $1 * 1000}'
+}
+
+# 使用量の1行を標準エラーに出す。<発言の字数> <ミリ秒> [後ろに足す文]。費用の見積もりに使う（Gemini の音声は1秒25トークン）
+usage_line() {
+  awk -v c="$1" -v ms="$2" -v tail="${3:-}" 'BEGIN {
+    s = int(ms / 1000 + 0.5)
+    if (s >= 3600) d = sprintf("%d 時間 %d 分", int(s / 3600), int(s % 3600 / 60))
+    else if (s >= 60) d = sprintf("%d 分 %d 秒", int(s / 60), s % 60)
+    else d = sprintf("%d 秒", s)
+    printf "使用量: 発言 %d 字、音声 %s%s\n", c, d, tail
+  }' >&2
+}
+
 if [ -n "$chapter" ]; then
   n=$(printf '%03d' "$chapter")
   has_audio "$n" || { echo "台本に発言がありません: $work/dialogue/$n.tsv" >&2; exit 1; }
   make_audio "$n" || exit 1
+  if [ "$mode" = dialogue ]; then
+    usage_line "$(text chars < "$adir/speak/$n.tsv")" "$(duration_ms "$adir/$n.m4a")"
+  fi
   echo "$adir/$n.m4a"
   exit 0
 fi
 
 : > "$meta_dir/durations.tsv"
 : > "$meta_dir/concat.txt"
+[ "$mode" = read ] || : > "$meta_dir/usage.tsv"
 while IFS=$'\t' read -r n t; do
   has_audio "$n" || continue
   make_audio "$n" < /dev/null || exit 1
-  ms=$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$adir/$n.m4a" < /dev/null | awk '{printf "%d", $1 * 1000}')
+  ms=$(duration_ms "$adir/$n.m4a")
   printf '%s\t%s\n' "$t" "$ms" >> "$meta_dir/durations.tsv"
+  if [ "$mode" = dialogue ]; then
+    # 使用量: 節の題<TAB>発言の字数<TAB>音声の秒数
+    printf '%s\t%s\t%s\n' "$t" "$(text chars < "$adir/speak/$n.tsv")" "$(awk -v ms="$ms" 'BEGIN { printf "%.1f", ms / 1000 }')" >> "$meta_dir/usage.tsv"
+  fi
   printf "file '%s%s.m4a'\n" "$rel" "$n" >> "$meta_dir/concat.txt"
 done < "$work/chapters.tsv"
 [ -s "$meta_dir/concat.txt" ] || { echo "音声にする節がありません" >&2; exit 1; }
@@ -309,4 +375,8 @@ if ! ffmpeg -v error -y -f concat -safe 0 -i "$meta_dir/concat.txt" -i "$meta_di
   exit 1
 fi
 mv "$tmp_out" "$out" || exit 1
+if [ "$mode" = dialogue ]; then
+  total=$(awk -F'\t' '{ c += $2; s += $3 } END { printf "%d %d", c, s * 1000 }' "$meta_dir/usage.tsv")
+  usage_line "${total% *}" "${total#* }" "（節ごとは ${meta_dir}/usage.tsv）"
+fi
 echo "完了: ${out}（$(wc -l < "$meta_dir/concat.txt" | tr -d ' ') 章）"

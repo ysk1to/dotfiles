@@ -11,7 +11,7 @@ allowed-tools: Bash(~/.claude/skills/pdf-audio/pdf-audio.sh:*)
 
 形は2つある。どちらにするかは本人に聞く（はっきりしていれば聞かない）。
 - **朗読**（既定）: 本文をそのまま macOS の `say` で読む。費用はかからない。手順は 1〜4。
-- **対話**: 節ごとに Claude が2人の対話の台本を書き、Google Cloud Text-to-Speech（Chirp 3: HD）の2つの声で音声にする。本文を詳しく解説する形で、NotebookLM の音声解説に近い。字数に応じて Google Cloud の費用がかかる。手順は 1 のあと 5。
+- **対話**: 節ごとに Claude が2人の対話の台本を話し言葉で書き、Google Cloud Text-to-Speech の Gemini の音声モデルで、2人の会話としてまとめて音声にする。本文を詳しく解説する形で、NotebookLM の音声解説に近い。音声の長さに応じて Google Cloud の費用がかかる（無料の範囲はない。目安は 5-4）。手順は 1 のあと 5。
 
 ## 1. PDF を確かめる
 
@@ -55,7 +55,7 @@ ffprobe -v error -show_chapters -show_entries format=duration:format_tags=title,
 ### 5-1. 準備
 
 - 課金先の Google Cloud のプロジェクト ID を、環境変数 `PDF_AUDIO_PROJECT` か `-p` で渡す。わからなければ本人に聞く。ID はリポジトリやスキルのファイルに書かない。
-- そのプロジェクトで Text-to-Speech API が有効で、`gcloud auth print-access-token` がトークンを出すことを確かめる。出なければ、`gcloud auth login` を本人に頼む。
+- そのプロジェクトで Text-to-Speech API と Agent Platform API（Gemini の音声モデルに要る）が有効で、`gcloud auth print-access-token` がトークンを出すことを確かめる。出なければ、`gcloud auth login` を本人に頼む。
 - 文字の取り出しと章分けだけをする。
 
 ```sh
@@ -71,7 +71,8 @@ ffprobe -v error -show_chapters -show_entries format=duration:format_tags=title,
 1. 書く役: Agent ツールで general-purpose のサブエージェントを起動し、`references/dialogue-writer.md` のプロンプトを渡す。`dialogue/NNN.draft.tsv` ができる。
 2. 突き合わせる役: 書く役とは別のサブエージェントを起動し、`references/dialogue-reviewer.md` のプロンプトを渡す。本文にないこと・抜け・数字の誤りを直した `dialogue/NNN.tsv` と、直した所の一覧 `dialogue/NNN.review.md` ができる。
 
-- 書き方の決まり（詳しさ、例と数字を省かない、図と数式を言葉にする、本の冒頭と節のつなぎ方）は `references/dialogue-rules.md` にある。両方の役がこれを読む。
+- 書き方の決まり（詳しさ、例と数字を省かない、図と数式を言葉にする、話し言葉で書く、本の冒頭と節のつなぎ方）は `references/dialogue-rules.md` にある。両方の役がこれを読む。
+- 台本は話し言葉で書く。相づち（「へえ」「うんうん」）、言いよどみ（「うーん…」）、笑い（`[laughs]`）を入れるが、中身は落とさない。
 - プロンプトの「本の中の位置」と前後の節の題は、`chapters.tsv` の順で決める。章（1段目）の題は `outline.tsv` から取る。
 - ぶつからないので、節は4つほどずつ同時に進めてよい。
 - 途中で止まっても、続きから再開できる。`dialogue/NNN.tsv` がある節は済んでいるので飛ばし、`NNN.draft.tsv` だけがある節は突き合わせから始める。
@@ -84,7 +85,9 @@ ffprobe -v error -show_chapters -show_entries format=duration:format_tags=title,
 ~/.claude/skills/pdf-audio/pdf-audio.sh -m dialogue -c <番号> <PDF>
 ```
 
-- 出たパスの `.m4a` を本人に聞いてもらう。声は `-A`（解説役。既定 `ja-JP-Chirp3-HD-Charon`）と `-B`（聞き手役。既定 `ja-JP-Chirp3-HD-Kore`）で変えられる。声を変えたら、1冊分を作るときも同じ声を渡す。
+- 出たパスの `.m4a` を本人に聞いてもらう。あわせて、出た使用量（発言の字数と音声の長さ）を伝える。
+- 声は `-A`（解説役。既定 `Charon`）と `-B`（聞き手役。既定 `Kore`）、モデルは `-M`（既定 `gemini-3.1-flash-tts-preview`）で変えられる。会話全体の話し方の指示は、スキルの `dialogue-prompt.txt` が既定で、作業ディレクトリに `dialogue-prompt.txt` を置くとそちらを使う（`-P` でファイルを渡してもよい）。変えたら、1冊分を作るときも同じものを渡す。
+- Gemini のモデルが使えない（プレビューが終わった、など）ときは、`-e chirp` で Chirp 3: HD の声で1発言ずつ作れる（声の既定は `ja-JP-Chirp3-HD-Charon` と `ja-JP-Chirp3-HD-Kore`）。Chirp は1文が長いと断るので、100字を超える文がある台本は止まる。
 - 読み違いは、台本の発言をひらがなやカタカナに直すか、作業ディレクトリの `dict.tsv` に足す（辞書は発言にも当たる）。
 
 ### 5-4. 1冊分を作る
@@ -94,7 +97,9 @@ ffprobe -v error -show_chapters -show_entries format=duration:format_tags=title,
 ```
 
 - 台本のない節があると、そのパスを出して終了コード 4 で止まる。5-2 に戻って書く。
-- Bash の `run_in_background` で実行し、終わりの通知を待つ。発言を1つずつ音声にし（`-j` で同時に送る数を変えられる。既定 4）、0.35秒の間をはさんでつなぐ。
-- 台本（辞書を当てたあと）と声が前の回と同じ節は作り直さないので、止まったら同じコマンドで続きから作れる。台本を直したら、直した節だけ作り直す。
+- Bash の `run_in_background` で実行し、終わりの通知を待つ。節の台本を発言の切れ目で約3,600 バイト（3分ほど）ずつに分けて音声にし（`-j` で同時に送る数を変えられる。既定 4）、0.35秒の間をはさんでつなぐ。
+- 台本（辞書を当てたあと）とモデル・声・話し方の指示が前の回と同じ節は作り直さないので、止まったら同じコマンドで続きから作れる。台本を直したら、直した節だけ作り直す。
 - 出力は PDF と同じ場所の `<PDF の名前>.dialogue.m4b`（`-o` で変えられる）。書名のタグには「（対話）」が付く。発言のない台本の節は章にしない。
 - 仕上がりは 4 と同じに確かめる。
+- 終わると、1冊の使用量（発言の字数と音声の長さ）を出す。節ごとの値は `dialogue-audio/usage.tsv`（「節の題<TAB>発言の字数<TAB>音声の秒数」）にある。
+- 費用の目安: Gemini の音声は、出力の音声1秒が25トークンで、`gemini-3.1-flash-tts-preview` の出力は100万トークンあたり20ドル（2026年12月に Text-to-Speech の料金のページで確かめた）なので、音声1時間で約1.8ドル。入力の文字（100万トークンあたり1ドル）はその数パーセントにとどまる。試しでは、台本の発言1,000字がおよそ2分45秒の音声（約0.08ドル）になった。本文30万字ほど（350ページほど）の本で、台本が本文の0.6〜1.1倍なら、音声は8〜15時間、費用は15〜28ドルほどになる。料金とモデルは変わるので、使う前に料金のページで確かめ、安いモデルが出ていれば `-M` で試聴して比べる。
