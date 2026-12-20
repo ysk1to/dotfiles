@@ -351,7 +351,7 @@ sub split_chapters {
         chomp $line;
         my ($page, $lv, $t) = split /\t/, $line, 3;
         next unless defined $t && $page =~ /^\d+$/ && $lv =~ /^\d+$/ && $lv <= $level;
-        next if @marks && $page <= $marks[-1][0];
+        next if @marks && $page < $marks[-1][0];
         push @marks, [ $page, $t ];
     }
     close $fh;
@@ -359,19 +359,24 @@ sub split_chapters {
     unshift @marks, [ 1, '前付け' ] if $marks[0][0] > 1;
 
     # 全ページの行を1列に並べ、各章の始まりの位置を決める。
-    # 章のはじめのページに題と同じ行（空白を除いて）があれば、そこから始める（ページの途中で始まる章のため）
+    # 章のはじめのページに題と同じ行（空白を除いて）があれば、そこから始める（ページの途中で始まる章のため）。
+    # 同じページから始まるしおりは、前の章の始まりより後ろに題の行があるときだけ別の章にし、なければ前の章にまとめる
     my @flat;    # [ページの位置（0から）, 行]
     for my $p (0 .. $#pages) {
         push @flat, [ $p, $_ ] for split /\n/, $pages[$p];
     }
     my $key = sub { return $_[0] =~ s/\s+//gr };
-    my @start;
+    my (@kept, @start);
     for my $m (@marks) {
+        my $same = @kept && $kept[-1][0] == $m->[0];
         my @on_page = grep { $flat[$_][0] == $m->[0] - 1 } 0 .. $#flat;
-        my ($hit) = grep { $key->($flat[$_][1]) eq $key->($m->[1]) } @on_page;
+        my ($hit) = grep { (!$same || $_ > $start[-1]) && $key->($flat[$_][1]) eq $key->($m->[1]) } @on_page;
+        next if $same && !defined $hit;
         my $first = @on_page ? $on_page[0] : (grep { $flat[$_][0] >= $m->[0] - 1 } 0 .. $#flat)[0];
+        push @kept,  $m;
         push @start, $hit // $first // scalar @flat;
     }
+    @marks = @kept;
 
     mkdir $outdir unless -d $outdir;
     unlink glob("$outdir/*.txt");

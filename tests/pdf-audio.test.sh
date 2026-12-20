@@ -165,6 +165,41 @@ ${FF}1章の終わり。" "$(cat "$outm/002.txt")"
 assert_eq "ページの途中で始まる章は、題の行より前を前の章に入れる（その章）" "第2章
 2章の本文。
 ${FF}2章の続き。" "$(cat "$outm/003.txt")"
+# 同じページから始まる節: しおりの題と同じ行（空白を除いて）がページの中にあれば、そこで分ける
+outs="$tmp_root/chapters-samepage"
+printf '3\t2\t1-1. はじめの節\n3\t2\t1-2. つぎの節\n5\t2\t1-3. 3つめの節\n' > "$tmp_root/outline-samepage.tsv"
+printf '表紙\n%s目次\n%s1-1. はじめの節\n1-1の本文。\n1-2.  つぎの節\n1-2の本文。\n%s1-2の続き。\n%s1-3. 3つめの節\n1-3の本文。\n%s' "$FF" "$FF" "$FF" "$FF" "$FF" > "$tmp_root/clean-samepage.txt"
+assert_eq "同じページから始まる節は、題の行で別々の章に分ける（一覧）" "001	前付け
+002	1-1. はじめの節
+003	1-2. つぎの節
+004	1-3. 3つめの節" "$(text split "$tmp_root/outline-samepage.tsv" "$outs" 2 "書名" < "$tmp_root/clean-samepage.txt")"
+assert_eq "同じページから始まる節は、題の行で別々の章に分ける（前の節）" "1-1. はじめの節
+1-1の本文。" "$(cat "$outs/002.txt")"
+assert_eq "同じページから始まる節は、題の行で別々の章に分ける（あとの節）" "1-2. つぎの節
+1-2の本文。
+${FF}1-2の続き。" "$(cat "$outs/003.txt")"
+outsn="$tmp_root/chapters-samepage-nohead"
+printf '表紙\n%s目次\n%s1-1. はじめの節\n1-1の本文。\n1-2の本文。\n%s1-2の続き。\n%s1-3. 3つめの節\n1-3の本文。\n%s' "$FF" "$FF" "$FF" "$FF" "$FF" > "$tmp_root/clean-samepage-nohead.txt"
+assert_eq "同じページの2つめの節の題の行が本文になければ、前の節にまとめる（一覧）" "001	前付け
+002	1-1. はじめの節
+003	1-3. 3つめの節" "$(text split "$tmp_root/outline-samepage.tsv" "$outsn" 2 "書名" < "$tmp_root/clean-samepage-nohead.txt")"
+assert_eq "同じページの2つめの節の題の行が本文になければ、前の節にまとめる（本文）" "1-1. はじめの節
+1-1の本文。
+1-2の本文。
+${FF}1-2の続き。" "$(cat "$outsn/002.txt")"
+outsf="$tmp_root/chapters-samepage-firstnohead"
+printf '表紙\n%s目次\n%s1-1の本文。\n1-2. つぎの節\n1-2の本文。\n%s1-2の続き。\n%s1-3. 3つめの節\n1-3の本文。\n%s' "$FF" "$FF" "$FF" "$FF" "$FF" > "$tmp_root/clean-samepage-firstnohead.txt"
+text split "$tmp_root/outline-samepage.tsv" "$outsf" 2 "書名" < "$tmp_root/clean-samepage-firstnohead.txt" >/dev/null
+assert_eq "同じページのはじめの節の題の行がなくても、あとの節の題の行で分ける（前の節）" "1-1. はじめの節
+1-1の本文。" "$(cat "$outsf/002.txt")"
+assert_eq "同じページのはじめの節の題の行がなくても、あとの節の題の行で分ける（あとの節）" "1-2. つぎの節
+1-2の本文。
+${FF}1-2の続き。" "$(cat "$outsf/003.txt")"
+outso="$tmp_root/chapters-samepage-order"
+printf '表紙\n%s目次\n%s1-2. つぎの節\n1-1. はじめの節\n1-1の本文。\n%s1-1の続き。\n%s1-3. 3つめの節\n%s' "$FF" "$FF" "$FF" "$FF" "$FF" > "$tmp_root/clean-samepage-order.txt"
+assert_eq "同じページのあとの節の題の行は、前の節の始まりより後ろだけで探す" "001	前付け
+002	1-1. はじめの節
+003	1-3. 3つめの節" "$(text split "$tmp_root/outline-samepage.tsv" "$outso" 2 "書名" < "$tmp_root/clean-samepage-order.txt")"
 out2="$tmp_root/chapters2"
 assert_eq "段を深くすると節でも分ける（同じページの節は章にまとめる）" 4 "$(text split "$outline" "$out2" 2 "書名" < "$clean" | wc -l | tr -d ' ')"
 out3="$tmp_root/chapters3"
