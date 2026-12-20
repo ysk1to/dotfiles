@@ -259,6 +259,59 @@ file 'gap.wav'
 file '0003.wav'" "$(text concat-list 3 gap.wav)"
 assert_eq "発言が1つなら無音をはさまない" "file '0001.wav'" "$(text concat-list 1 gap.wav)"
 
+# -- 取り出す範囲（crop） --------------------------------------------------------
+# pdftotext -bbox-layout の出力の形を作る。行は「xMin yMin xMax yMax 文字」。空の行でページを区切る
+bbox() {
+  printf '<html><body><doc>\n'
+  local first=1
+  while IFS= read -r l; do
+    if [ -z "$l" ]; then
+      printf '</page>\n'
+      first=1
+      continue
+    fi
+    if [ "$first" -eq 1 ]; then
+      printf '<page width="420.0" height="595.3">\n'
+      first=0
+    fi
+    set -- $l
+    printf '<line xMin="%s" yMin="%s" xMax="%s" yMax="%s"><word xMin="%s" yMin="%s" xMax="%s" yMax="%s">%s</word></line>\n' \
+      "$1" "$2" "$3" "$4" "$1" "$2" "$3" "$4" "$5"
+  done
+  [ "$first" -eq 1 ] || printf '</page>\n'
+  printf '</doc></body></html>\n'
+}
+# 本文は x が 49〜389。奇数ページの右の外に、章の見出しの柱（Chapter・1・思考のリファクタリング）がある。
+# 柱の隣の本文の行は、pdftotext が柱と一緒にページの終わりに回してしまう。引数を渡すと、1ページ目の終わりの行の右端をそこまで延ばす
+side_pages() {
+  local n last
+  for n in 1 2 3 4 5 6; do
+    printf '49.6 43.7 258.4 52.9 本文の%sページ目のはじめの行です。\n' "$n"
+    printf '58.3 59.6 379.8 68.8 本文の%sページ目の段落です。\n' "$n"
+    last=189.0
+    [ "$n" -ne 1 ] || last="${1:-189.0}"
+    printf '49.6 91.5 %s 100.7 本文の%sページ目の終わりの行です。\n' "$last" "$n"
+    if [ $((n % 2)) -eq 1 ]; then
+      printf '397.7 42.5 406.9 51.7 Chapter\n'
+      printf '398.1 68.3 405.5 77.5 1\n'
+      printf '401.8 92.5 408.5 180.0 思考のリファクタリング\n'
+    fi
+    printf '\n'
+  done
+}
+assert_eq "ページの横に柱があれば、柱を除いて取り出す範囲を出す" "-x 0 -y 0 -W 397 -H 596" "$(side_pages | bbox | text crop)"
+assert_eq "柱が横になければ、範囲を出さない" "" \
+  "$(for n in 1 2 3; do printf '49.6 30.0 120.0 40.0 第1章\n49.6 50.0 380.0 60.0 本文の%s行目です。\n\n' "$n"; done | bbox | text crop)"
+assert_eq "範囲の端が本文の行にかかるなら、範囲を出さない" "" "$(side_pages 399.0 | bbox | text crop)"
+left_pages() {
+  for n in 1 2 3; do
+    printf '10.0 42.5 19.0 51.7 Chapter\n'
+    printf '30.0 43.7 380.0 52.9 本文の%sページ目です。\n\n' "$n"
+  done
+}
+assert_eq "ページの左に柱があれば、左を除く" "-x 20 -y 0 -W 400 -H 596" "$(left_pages | bbox | text crop)"
+assert_eq "位置の情報がなければ、範囲を出さない" "" "$(printf 'abc\f' | text crop)"
+
 # -- pdf-audio.sh の止まり方 ---------------------------------------------------
 fakebin="$tmp_root/fakebin"
 mkdir -p "$fakebin"
@@ -284,6 +337,33 @@ msg=$(PATH="$fakebin:$PATH" "$skill/pdf-audio.sh" -w "$tmp_root/work" "$pdf" 2>&
 code=$?
 assert_eq "文字のない PDF なら 3 で止まる" 3 "$code"
 assert_eq "文字のない PDF ならその旨を出す" yes "$(printf '%s' "$msg" | grep -q '文字が取れません' && echo yes || echo no)"
+
+# 位置の情報（-bbox-layout）には柱のあるページを、文字には引数を書く偽物
+cropbin="$tmp_root/cropbin"
+mkdir -p "$cropbin"
+side_pages | bbox > "$tmp_root/side-bbox.html"
+cat > "$cropbin/pdftotext" <<EOF
+#!/bin/bash
+out="\${*: -1}"
+case " \$* " in
+  *" -bbox-layout "*) cp "$tmp_root/side-bbox.html" "\$out" ;;
+  *) printf '%s\n' "\$*" > "\$out" ;;
+esac
+EOF
+cat > "$cropbin/swift" <<'EOF'
+#!/bin/bash
+:
+EOF
+chmod +x "$cropbin"/*
+cwork="$tmp_root/crop-work"
+PATH="$cropbin:$fakebin:$PATH" "$skill/pdf-audio.sh" -n -w "$cwork" "$pdf" >/dev/null 2>&1
+assert_eq "ページの横に柱があれば、柱を除いた範囲の文字を取り出す" yes \
+  "$(grep -q -- '-x 0 -y 0 -W 397 -H 596' "$cwork/text.txt" 2>/dev/null && echo yes || echo no)"
+printf 'old\n' > "$cwork/text.txt"
+rm -f "$cwork/crop.txt"
+PATH="$cropbin:$fakebin:$PATH" "$skill/pdf-audio.sh" -n -w "$cwork" "$pdf" >/dev/null 2>&1
+assert_eq "範囲を決める前の回の文字は、取り出し直す" yes \
+  "$(grep -q -- '-W 397' "$cwork/text.txt" 2>/dev/null && echo yes || echo no)"
 
 # -- pdf-audio.sh の対話の形 ----------------------------------------------------
 # pdftotext・swift・gcloud・curl・ffmpeg・ffprobe を偽物に差し替える。偽物の呼ばれ方は $log に残す
