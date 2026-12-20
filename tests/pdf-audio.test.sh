@@ -200,6 +200,17 @@ printf '表紙\n%s目次\n%s1-2. つぎの節\n1-1. はじめの節\n1-1の本�
 assert_eq "同じページのあとの節の題の行は、前の節の始まりより後ろだけで探す" "001	前付け
 002	1-1. はじめの節
 003	1-3. 3つめの節" "$(text split "$tmp_root/outline-samepage.tsv" "$outso" 2 "書名" < "$tmp_root/clean-samepage-order.txt")"
+# 見出しが複数行に分かれた節: 「補講」と「2-5. …」の間に空行があっても、つないで題と比べる
+outml="$tmp_root/chapters-multiline"
+printf '3\t2\t2-4. 前の節\n4\t2\t補講 2-5. あとの節\n' > "$tmp_root/outline-multiline.tsv"
+printf '表紙\n%s目次\n%s2-4. 前の節\n2-4の本文。\n%s2-4の終わり。\n\n補講\n\n2-5. あとの節\n\n2-5の本文。\n%s' "$FF" "$FF" "$FF" "$FF" > "$tmp_root/clean-multiline.txt"
+text split "$tmp_root/outline-multiline.tsv" "$outml" 2 "書名" < "$tmp_root/clean-multiline.txt" >/dev/null
+assert_eq "見出しが複数行に分かれた節は、その見出しから始める（前の節）" "2-4. 前の節
+2-4の本文。
+${FF}2-4の終わり。" "$(cat "$outml/002.txt")"
+assert_eq "見出しが複数行に分かれた節は、その見出しから始め、見出しの行を本文から除く（あとの節）" "補講 2-5. あとの節
+
+2-5の本文。" "$(cat "$outml/003.txt")"
 out2="$tmp_root/chapters2"
 assert_eq "段を深くすると節でも分ける（同じページの節は章にまとめる）" 4 "$(text split "$outline" "$out2" 2 "書名" < "$clean" | wc -l | tr -d ' ')"
 out3="$tmp_root/chapters3"
