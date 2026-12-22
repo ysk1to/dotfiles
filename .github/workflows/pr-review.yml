@@ -42,7 +42,7 @@ jobs:
       - name: Lint とテスト
         id: test
         timeout-minutes: 15
-        # 落ちたら test ジョブを赤にする。review ジョブは if: always() で動き、outputs.outcome で結果を受け取ってマージを止める
+        # 落ちたら test ジョブを赤にする。review ジョブは if: !cancelled() で動き、outputs.outcome で結果を受け取ってマージを止める
         run: |
           set -e
           command -v shellcheck >/dev/null || brew install shellcheck
@@ -58,7 +58,8 @@ jobs:
   review:
     needs: test
     # test が失敗・スキップしても、結果を PR に伝えるために動かす（対象外の PR は除く）
-    if: always() && github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    # 新しい push で取り消された回では動かさない（always() だと取り消しても動き、古いコミットに要確認が付く。claude-auto-dev の #401）
+    if: ${{ !cancelled() && github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -162,8 +163,17 @@ jobs:
           claude_args: ${{ steps.prompt.outputs.claude_args }}
       # <<< pr-review 共通: review
 
+      # review の途中で新しい push に取り消された回は、古いコミットに要確認を付けないよう、「マージするか決める」を動かさない（claude-auto-dev の #431）。
+      # cancelled() はジョブの時間切れでも真になりうるので、PR の先頭が変わったかで見分ける。変わっていないか、確かめられなければ、今までどおり知らせる
+      - name: 新しい push で取り消されたかを確かめる
+        id: superseded
+        if: cancelled()
+        run: |
+          head=$(gh api "repos/${{ github.repository }}/pulls/$PR" -q .head.sha)
+          if [ "$head" != "$HEAD_SHA" ]; then echo "yes=true" >> "$GITHUB_OUTPUT"; fi
+
       - name: マージするか決める
-        if: always()
+        if: always() && steps.superseded.outputs.yes != 'true'
         env:
           TEST: ${{ needs.test.outputs.outcome }}
           CHECKS_REACHED: ${{ needs.test.outputs.checks_reached }}
