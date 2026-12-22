@@ -9,6 +9,9 @@ ITERM_DIR  := $(HOME)/Library/Application Support/iTerm2/DynamicProfiles
 # Claude Code のスキル。~/.claude/skills には Claude が管理するディレクトリ（synced）もあるので、スキルごとにリンクする
 SKILLS := $(notdir $(wildcard claude/skills/*))
 
+# Claude Code の MOD（プラグイン）。~/.claude/skills に置いたものは自動で読み込まれるので、スキルと同じ場所にリンクする
+MODS := $(notdir $(wildcard claude/mods/*))
+
 # ほかの人が公開しているスキル。中身はリポジトリに入れず、コミットを決めて取得する（bin/claude-skill-install）
 # 「名前,リポジトリの URL,コミット,リポジトリの中のフォルダ」の形で持つ。更新するときは、中身を確かめてからコミットを書き換える
 EXTERNAL_SKILLS := yomiyasu,https://github.com/nanaism/yomiyasu,3042154ee537c1b7093eefed00a97b40aae9446d,skills/yomiyasu # v3.2.0
@@ -17,11 +20,12 @@ EXTERNAL_SKILLS := yomiyasu,https://github.com/nanaism/yomiyasu,3042154ee537c1b7
 LINKS := $(foreach val, $(DOTFILES), $(DOTPATH)/$(val),$(HOME)/$(val)) \
          $(foreach val, keybindings.json settings.json CLAUDE.md, $(DOTPATH)/claude/$(val),$(HOME)/.claude/$(val)) \
          $(foreach val, $(SKILLS), $(DOTPATH)/claude/skills/$(val),$(HOME)/.claude/skills/$(val)) \
+         $(foreach val, $(MODS), $(DOTPATH)/claude/mods/$(val),$(HOME)/.claude/skills/$(val)) \
          $(foreach val, settings.json keybindings.json, $(DOTPATH)/vscode/$(val),$(subst $() ,@,$(VSCODE_DIR))/$(val)) \
          $(DOTPATH)/iterm2/profile.json,$(subst $() ,@,$(ITERM_DIR))/dotfiles.json
 
 # コメントを含まない JSON（VSCode の設定は JSONC なので別扱い）
-JSON_FILES  := $(wildcard claude/*.json iterm2/*.json)
+JSON_FILES  := $(wildcard claude/*.json claude/mods/*/.claude-plugin/plugin.json claude/mods/*/hooks/*.json iterm2/*.json)
 JSONC_FILES := $(wildcard vscode/*.json)
 SCRIPTS     := $(wildcard bin/* claude/skills/*/*.sh)
 
@@ -53,6 +57,7 @@ deploy-claude: ## Create symlink of Claude Code settings
 	@$(foreach val, keybindings.json settings.json CLAUDE.md, ln -sfnv $(DOTPATH)/claude/$(val) $(HOME)/.claude/$(val);)
 	@mkdir -p $(HOME)/.claude/skills
 	@$(foreach val, $(SKILLS), ln -sfnv $(DOTPATH)/claude/skills/$(val) $(HOME)/.claude/skills/$(val);)
+	@$(foreach val, $(MODS), ln -sfnv $(DOTPATH)/claude/mods/$(val) $(HOME)/.claude/skills/$(val);)
 	@for skill in $(EXTERNAL_SKILLS); do \
 	  $(DOTPATH)/bin/claude-skill-install $$(echo "$$skill" | tr ',' ' ') || exit 1; \
 	done

@@ -49,12 +49,18 @@ assert_eq "deploy は ~/.github にリンクしない" "" "$(echo "$deploy" | gr
 assert_eq "deploy は ~/.claude にリンクしない" "" "$(echo "$deploy" | grep -E " $home/\.claude$")"
 assert_eq "deploy は ~/.zshrc にリンクする" "1" "$(echo "$deploy" | grep -cE " $home/\.zshrc$")"
 
+# Claude Code の MOD（claude/mods/）は、自動で読み込まれる ~/.claude/skills/ にリンクする
+deploy_claude=$(run_make -n deploy-claude | tr ';' '\n')
+assert_eq "deploy-claude は MOD を ~/.claude/skills にリンクする" "1" \
+  "$(echo "$deploy_claude" | grep -cE "/claude/mods/expand-paste $home/\.claude/skills/expand-paste$")"
+
 # check は .github と .claude を確かめず、NG の行にパスを出す（UTF-8 のロケールで）
 # パスが欠けると .github・.claude の行も見えなくなるので、NG の行にパスが出ることも合わせて確かめる
 check=$(run_make check)
 assert_eq "check は ~/.github を確かめない" "" "$(echo "$check" | grep -F "$home/.github")"
 assert_eq "check は ~/.claude を確かめない" "" "$(echo "$check" | grep -E "$home/\.claude(（|$)")"
 assert_eq "NG の行にパスが出る" "  NG  $home/.zshrc（make install で作り直せます）" "$(echo "$check" | grep -F "$home/.zshrc")"
+assert_eq "check は MOD のリンクを確かめる" "1" "$(echo "$check" | grep -cF "$home/.claude/skills/expand-paste（")"
 
 if [ "$failures" -ne 0 ]; then
   echo "$failures failed"

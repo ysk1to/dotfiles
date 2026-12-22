@@ -1,0 +1,5 @@
+{
+  "name": "expand-paste",
+  "version": "0.1.0",
+  "description": "貼り付けた長文を折りたたまず、入力欄に全文で表示する"
+}
