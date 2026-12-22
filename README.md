@@ -29,6 +29,8 @@ macOS用の設定ファイル管理リポジトリ
   - ほかの人が公開しているスキルは中身をリポジトリに入れず、`Makefile`の`EXTERNAL_SKILLS`にコミットを書いて`make deploy-claude`で取得する
     - [yomiyasu](https://github.com/nanaism/yomiyasu) - AIが書いた日本語を推敲する
     - 更新するときは、新しい版の中身を確かめてから`EXTERNAL_SKILLS`のコミットを書き換え、`make deploy-claude`を実行する
+  - `mods/` - Claude CodeのMOD（画面や動きを変えるプラグイン。MODごとに`~/.claude/skills/`へシンボリックリンクすると、自動で読み込まれる）
+    - `expand-paste/` - 貼り付けた長文を`[Pasted text #1 +29 lines]`と折りたたまず、入力欄に全文で表示する。中身は`pbpaste`で読み直し、行数が合わないときは何も変えない。約1万字を超えると、Claude Codeが画面の途中を`[...Truncated text...]`と省略するが、送られるのは全文。テストは`claude plugin test claude/mods/expand-paste`
   - PCごとの設定は Git 管理外の `~/.claude/settings.local.json` に書く
   - 個人の情報は Git 管理外のファイルに書き、`CLAUDE.md` から `@` で読み込む
     - `~/.claude/notion-hub.local.md` - Notion のハブと DB の URL
